@@ -1,0 +1,556 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>PolyTrack GA Telemetry</title>
+  <style>
+    :root {
+      --bg: #0f1118;
+      --bg-alt: #151a24;
+      --panel: #1b2130;
+      --panel-alt: #222a3c;
+      --line: #313b52;
+      --text: #e8edf7;
+      --text-muted: #9caccc;
+      --good: #65d88a;
+      --warn: #f7ba62;
+      --accent: #64c4ff;
+      --accent-2: #95ffda;
+      --danger: #f57474;
+      --font: "Trebuchet MS", "Segoe UI", Tahoma, sans-serif;
+    }
+
+    * {
+      box-sizing: border-box;
+    }
+
+    html, body {
+      margin: 0;
+      min-height: 100%;
+      background:
+        radial-gradient(900px 420px at 5% -10%, #30487466 0%, #00000000 60%),
+        radial-gradient(700px 420px at 95% 0%, #23515f66 0%, #00000000 65%),
+        linear-gradient(160deg, #0e1119 0%, #0a0d14 100%);
+      color: var(--text);
+      font-family: var(--font);
+    }
+
+    body {
+      padding: 16px;
+    }
+
+    .layout {
+      max-width: 980px;
+      margin: 0 auto;
+      display: grid;
+      grid-template-columns: repeat(12, minmax(0, 1fr));
+      gap: 12px;
+      opacity: 0;
+      transform: translateY(6px);
+      animation: enter 360ms ease-out forwards;
+    }
+
+    @keyframes enter {
+      to {
+        opacity: 1;
+        transform: translateY(0);
+      }
+    }
+
+    .panel {
+      background: linear-gradient(170deg, var(--panel) 0%, var(--panel-alt) 100%);
+      border: 1px solid var(--line);
+      border-radius: 12px;
+      padding: 12px 14px;
+      box-shadow: 0 10px 24px #00000040;
+    }
+
+    .hero {
+      grid-column: 1 / -1;
+      display: flex;
+      gap: 12px;
+      justify-content: space-between;
+      align-items: center;
+      flex-wrap: wrap;
+    }
+
+    .title {
+      margin: 0;
+      letter-spacing: 0.06em;
+      text-transform: uppercase;
+      font-size: 15px;
+      color: var(--text-muted);
+    }
+
+    .session {
+      margin: 4px 0 0;
+      font-size: 24px;
+      font-weight: 700;
+      color: var(--accent-2);
+    }
+
+    .status-pill {
+      padding: 8px 12px;
+      border-radius: 999px;
+      border: 1px solid;
+      font-size: 13px;
+      font-weight: 700;
+      letter-spacing: 0.04em;
+      text-transform: uppercase;
+    }
+
+    .status-idle {
+      color: var(--warn);
+      border-color: #a0793f;
+      background: #332914;
+    }
+
+    .status-live {
+      color: var(--good);
+      border-color: #3f925d;
+      background: #172b20;
+    }
+
+    .metric {
+      grid-column: span 3;
+      min-width: 0;
+    }
+
+    .metric .label {
+      color: var(--text-muted);
+      text-transform: uppercase;
+      letter-spacing: 0.05em;
+      font-size: 12px;
+      margin: 0;
+    }
+
+    .metric .value {
+      margin: 4px 0 0;
+      font-size: 26px;
+      line-height: 1.1;
+      font-weight: 700;
+      color: var(--accent);
+      word-break: break-word;
+    }
+
+    .metric .sub {
+      margin: 6px 0 0;
+      color: var(--text-muted);
+      font-size: 12px;
+    }
+
+    .split {
+      grid-column: span 6;
+    }
+
+    .section-title {
+      margin: 0 0 10px;
+      color: var(--text-muted);
+      text-transform: uppercase;
+      letter-spacing: 0.06em;
+      font-size: 12px;
+    }
+
+    .kv {
+      display: grid;
+      grid-template-columns: 1fr auto;
+      gap: 8px;
+      border-top: 1px solid #2d3650;
+      padding: 7px 0;
+      font-size: 13px;
+    }
+
+    .kv:first-of-type {
+      border-top: none;
+      padding-top: 0;
+    }
+
+    .kv .k {
+      color: var(--text-muted);
+    }
+
+    .kv .v {
+      color: var(--text);
+      font-weight: 600;
+      font-variant-numeric: tabular-nums;
+    }
+
+    .control-grid {
+      display: grid;
+      grid-template-columns: repeat(5, minmax(0, 1fr));
+      gap: 8px;
+    }
+
+    .control {
+      border: 1px solid #3a4767;
+      border-radius: 8px;
+      text-align: center;
+      padding: 8px 0;
+      font-weight: 700;
+      color: var(--text-muted);
+      background: #1a2233;
+    }
+
+    .control.active {
+      border-color: #4db5ef;
+      background: #14324b;
+      color: #9ee2ff;
+    }
+
+    .table-wrap {
+      overflow-x: auto;
+    }
+
+    table {
+      width: 100%;
+      border-collapse: collapse;
+      font-size: 12px;
+      font-variant-numeric: tabular-nums;
+    }
+
+    th, td {
+      border-top: 1px solid #2d3650;
+      padding: 6px 4px;
+      text-align: right;
+      white-space: nowrap;
+    }
+
+    th:first-child, td:first-child {
+      text-align: left;
+    }
+
+    th {
+      color: var(--text-muted);
+      font-weight: 600;
+      letter-spacing: 0.04em;
+      text-transform: uppercase;
+      font-size: 11px;
+    }
+
+    .inactive-note {
+      grid-column: 1 / -1;
+      border: 1px dashed #6a5531;
+      border-radius: 12px;
+      background: #2d2415;
+      color: #f4cf9e;
+      padding: 12px;
+      font-size: 14px;
+    }
+
+    @media (max-width: 900px) {
+      .metric {
+        grid-column: span 6;
+      }
+      .split {
+        grid-column: 1 / -1;
+      }
+    }
+
+    @media (max-width: 520px) {
+      .metric {
+        grid-column: 1 / -1;
+      }
+    }
+  </style>
+</head>
+<body>
+<main class="layout">
+  <section class="panel hero">
+    <div>
+      <p class="title">PolyTrack Genetic Algorithm Telemetry</p>
+      <p class="session" id="sessionText">Waiting for active map</p>
+    </div>
+    <div id="statusPill" class="status-pill status-idle">Idle</div>
+  </section>
+
+  <section id="inactiveNote" class="inactive-note">
+    Open and start a map run in PolyTrack. Telemetry appears only during active map simulation.
+  </section>
+
+  <section class="panel metric">
+    <p class="label">Frame</p>
+    <p class="value" id="mFrame">-</p>
+    <p class="sub" id="mCarId">Car -</p>
+  </section>
+
+  <section class="panel metric">
+    <p class="label">Speed (km/h)</p>
+    <p class="value" id="mSpeed">-</p>
+    <p class="sub" id="mPlanar">Planar/frame: -</p>
+  </section>
+
+  <section class="panel metric">
+    <p class="label">Checkpoint Index</p>
+    <p class="value" id="mCheckpoint">-</p>
+    <p class="sub" id="mFinish">Finish frame: -</p>
+  </section>
+
+  <section class="panel metric">
+    <p class="label">Wheel Contact</p>
+    <p class="value" id="mContact">-</p>
+    <p class="sub" id="mAirborne">Airborne: -</p>
+  </section>
+
+  <section class="panel split">
+    <h2 class="section-title">Core State</h2>
+    <div class="kv"><span class="k">Position (x, y, z)</span><span class="v" id="kPosition">-</span></div>
+    <div class="kv"><span class="k">Quaternion (x, y, z, w)</span><span class="v" id="kQuaternion">-</span></div>
+    <div class="kv"><span class="k">Yaw (rad)</span><span class="v" id="kYaw">-</span></div>
+    <div class="kv"><span class="k">Collision impulse sum</span><span class="v" id="kImpulseSum">-</span></div>
+    <div class="kv"><span class="k">Skid avg</span><span class="v" id="kSkidAvg">-</span></div>
+    <div class="kv"><span class="k">Suspension length avg</span><span class="v" id="kSuspLenAvg">-</span></div>
+    <div class="kv"><span class="k">Suspension velocity avg</span><span class="v" id="kSuspVelAvg">-</span></div>
+  </section>
+
+  <section class="panel split">
+    <h2 class="section-title">Controls</h2>
+    <div class="control-grid">
+      <div class="control" id="cUp">UP</div>
+      <div class="control" id="cRight">RIGHT</div>
+      <div class="control" id="cDown">DOWN</div>
+      <div class="control" id="cLeft">LEFT</div>
+      <div class="control" id="cReset">RESET</div>
+    </div>
+    <h2 class="section-title" style="margin-top: 14px;">Wheel Data</h2>
+    <div class="table-wrap">
+      <table>
+        <thead>
+          <tr>
+            <th>Wheel</th>
+            <th>Contact</th>
+            <th>Skid</th>
+            <th>Susp Len</th>
+            <th>Susp Vel</th>
+          </tr>
+        </thead>
+        <tbody id="wheelBody">
+          <tr><td>0</td><td>-</td><td>-</td><td>-</td><td>-</td></tr>
+          <tr><td>1</td><td>-</td><td>-</td><td>-</td><td>-</td></tr>
+          <tr><td>2</td><td>-</td><td>-</td><td>-</td><td>-</td></tr>
+          <tr><td>3</td><td>-</td><td>-</td><td>-</td><td>-</td></tr>
+        </tbody>
+      </table>
+    </div>
+  </section>
+</main>
+
+<script>
+  (function () {
+    "use strict";
+
+    var CHANNEL_NAME = "polytrack_ga_telemetry_v1";
+    var STORAGE_KEY = "polytrack_ga_telemetry_latest_v1";
+    var STORAGE_POLL_MS = 250;
+
+    var channel = null;
+    try {
+      channel = new BroadcastChannel(CHANNEL_NAME);
+    } catch (err) {
+      channel = null;
+    }
+
+    var currentSession = 0;
+    var active = false;
+    var lastSeenStorageSeq = 0;
+
+    function toText(value) {
+      if (value === null || value === undefined || Number.isNaN(value)) {
+        return "-";
+      }
+      return String(value);
+    }
+
+    function toFixed(value, digits) {
+      if (typeof value !== "number" || !isFinite(value)) {
+        return "-";
+      }
+      return value.toFixed(digits);
+    }
+
+    function vectorText(v, digits) {
+      if (!v || typeof v !== "object") {
+        return "-";
+      }
+      return "(" + toFixed(v.x, digits) + ", " + toFixed(v.y, digits) + ", " + toFixed(v.z, digits) + ")";
+    }
+
+    function quatText(v) {
+      if (!v || typeof v !== "object") {
+        return "-";
+      }
+      return "(" + toFixed(v.x, 4) + ", " + toFixed(v.y, 4) + ", " + toFixed(v.z, 4) + ", " + toFixed(v.w, 4) + ")";
+    }
+
+    function setPill(isActive) {
+      var pill = document.getElementById("statusPill");
+      if (isActive) {
+        pill.textContent = "Live";
+        pill.className = "status-pill status-live";
+      } else {
+        pill.textContent = "Idle";
+        pill.className = "status-pill status-idle";
+      }
+    }
+
+    function setControl(id, isOn) {
+      var el = document.getElementById(id);
+      if (!el) {
+        return;
+      }
+      if (isOn) {
+        el.classList.add("active");
+      } else {
+        el.classList.remove("active");
+      }
+    }
+
+    function renderWheelRows(car) {
+      var body = document.getElementById("wheelBody");
+      var wheels = car.wheels || {};
+      var skid = Array.isArray(wheels.skidInfo) ? wheels.skidInfo : [];
+      var sl = Array.isArray(wheels.suspensionLength) ? wheels.suspensionLength : [];
+      var sv = Array.isArray(wheels.suspensionVelocity) ? wheels.suspensionVelocity : [];
+      var contactCount = typeof wheels.contactCount === "number" ? wheels.contactCount : 0;
+
+      var rows = [];
+      for (var i = 0; i < 4; i += 1) {
+        var contact = i < contactCount ? "yes" : "no";
+        rows.push(
+          "<tr>" +
+          "<td>" + i + "</td>" +
+          "<td>" + contact + "</td>" +
+          "<td>" + toText(skid[i]) + "</td>" +
+          "<td>" + toText(sl[i]) + "</td>" +
+          "<td>" + toText(sv[i]) + "</td>" +
+          "</tr>"
+        );
+      }
+      body.innerHTML = rows.join("");
+    }
+
+    function setActiveView(isActive, reason) {
+      active = isActive;
+      setPill(isActive);
+      var sessionText = document.getElementById("sessionText");
+      var inactiveNote = document.getElementById("inactiveNote");
+      if (isActive) {
+        sessionText.textContent = "Session " + currentSession + " active";
+        inactiveNote.style.display = "none";
+      } else {
+        sessionText.textContent = "Waiting for active map";
+        if (reason) {
+          inactiveNote.textContent = "Telemetry idle: " + reason + ". Start a map to stream GA datapoints.";
+        }
+        inactiveNote.style.display = "block";
+      }
+    }
+
+    function render(car, message) {
+      document.getElementById("mFrame").textContent = toText(car.frames);
+      document.getElementById("mCarId").textContent = "Car " + toText(car.id) + " • session " + toText(message.sessionId);
+      document.getElementById("mSpeed").textContent = toText(car.speedKmh);
+      document.getElementById("mPlanar").textContent = "Planar/frame: " + toText(car.derived && car.derived.planarSpeedPerFrame);
+      document.getElementById("mCheckpoint").textContent = toText(car.nextCheckpointIndex);
+      document.getElementById("mFinish").textContent = "Finish frame: " + toText(car.finishFrames);
+
+      var contactCount = car.wheels && typeof car.wheels.contactCount === "number" ? car.wheels.contactCount : "-";
+      document.getElementById("mContact").textContent = toText(contactCount) + " / 4";
+      document.getElementById("mAirborne").textContent = "Airborne: " + ((car.derived && car.derived.airborne) ? "yes" : "no");
+
+      document.getElementById("kPosition").textContent = vectorText(car.position, 3);
+      document.getElementById("kQuaternion").textContent = quatText(car.quaternion);
+      document.getElementById("kYaw").textContent = toText(car.yawRad);
+      document.getElementById("kImpulseSum").textContent = toText(car.collisions && car.collisions.impulseSum);
+      document.getElementById("kSkidAvg").textContent = toText(car.wheels && car.wheels.skidAverage);
+      document.getElementById("kSuspLenAvg").textContent = toText(car.wheels && car.wheels.suspensionLengthAverage);
+      document.getElementById("kSuspVelAvg").textContent = toText(car.wheels && car.wheels.suspensionVelocityAverage);
+
+      var controls = car.controls || {};
+      setControl("cUp", !!controls.up);
+      setControl("cRight", !!controls.right);
+      setControl("cDown", !!controls.down);
+      setControl("cLeft", !!controls.left);
+      setControl("cReset", !!controls.reset);
+
+      renderWheelRows(car);
+    }
+
+    function handleMessage(data) {
+      if (!data || typeof data !== "object") {
+        return;
+      }
+
+      if (typeof data.sessionId === "number") {
+        currentSession = data.sessionId;
+      }
+
+      if (data.type === "status") {
+        setActiveView(!!data.active, data.reason || null);
+        return;
+      }
+
+      if (data.type !== "telemetry") {
+        return;
+      }
+
+      if (!Array.isArray(data.cars) || data.cars.length === 0) {
+        return;
+      }
+
+      setActiveView(!!data.active, null);
+      if (!data.active) {
+        return;
+      }
+
+      render(data.cars[0], data);
+    }
+
+    function readStorageSnapshot() {
+      var raw;
+      try {
+        raw = localStorage.getItem(STORAGE_KEY);
+      } catch (err) {
+        return;
+      }
+      if (!raw) {
+        return;
+      }
+
+      var parsed;
+      try {
+        parsed = JSON.parse(raw);
+      } catch (err) {
+        return;
+      }
+
+      if (!parsed || typeof parsed !== "object") {
+        return;
+      }
+      if (typeof parsed.seq !== "number" || parsed.seq <= lastSeenStorageSeq) {
+        return;
+      }
+      lastSeenStorageSeq = parsed.seq;
+      if (parsed.message && typeof parsed.message === "object") {
+        handleMessage(parsed.message);
+      }
+    }
+
+    if (channel) {
+      channel.onmessage = function (event) {
+        handleMessage(event && event.data);
+      };
+    }
+
+    window.addEventListener("storage", function (event) {
+      if (event && event.key === STORAGE_KEY) {
+        readStorageSnapshot();
+      }
+    });
+
+    setInterval(readStorageSnapshot, STORAGE_POLL_MS);
+    readStorageSnapshot();
+  })();
+</script>
+</body>
+</html>
