@@ -1,0 +1,693 @@
+{
+  "base_url": "https://app-polytrack.kodub.com/0.5.2/",
+  "downloaded_count": 81,
+  "all_core_match": true,
+  "core_verification": {
+    "index.html": {
+      "status": 200,
+      "expected_sha256": "9b7cecdd546a5eca1ed440023f64fb485fdec07cd29a3b6b10431cfa3fcd3ad0",
+      "actual_sha256": "9b7cecdd546a5eca1ed440023f64fb485fdec07cd29a3b6b10431cfa3fcd3ad0",
+      "matches": true
+    },
+    "error_screen.bundle.js": {
+      "status": 200,
+      "expected_sha256": "74b2d8455a0fda6cc3ecc994ec8aebb3c33285f36af4ad1a2330343f7396abb3",
+      "actual_sha256": "74b2d8455a0fda6cc3ecc994ec8aebb3c33285f36af4ad1a2330343f7396abb3",
+      "matches": true
+    },
+    "main.bundle.js": {
+      "status": 200,
+      "expected_sha256": "5df1e8825b5c7c838a9b462d17faa6f75ea14e09496db81424b1c90b45b2995a",
+      "actual_sha256": "5df1e8825b5c7c838a9b462d17faa6f75ea14e09496db81424b1c90b45b2995a",
+      "matches": true
+    },
+    "simulation_worker.bundle.js": {
+      "status": 200,
+      "expected_sha256": "cf5df51f54475892d7d0a693f205905a358a94a6698576896d326c4b5d9462d8",
+      "actual_sha256": "cf5df51f54475892d7d0a693f205905a358a94a6698576896d326c4b5d9462d8",
+      "matches": true
+    },
+    "lib/ammo.wasm.js": {
+      "status": 200,
+      "expected_sha256": "7c7a01632e0f5d9e6ec0186102886de2baec34f8ce1553df7ef7f7f1cef1338e",
+      "actual_sha256": "7c7a01632e0f5d9e6ec0186102886de2baec34f8ce1553df7ef7f7f1cef1338e",
+      "matches": true
+    },
+    "lib/ammo.wasm.wasm": {
+      "status": 200,
+      "expected_sha256": "a73b547ed4289aa174bf3424b14b3cb8addc7fe708cd2636d306b72880d6ad13",
+      "actual_sha256": "a73b547ed4289aa174bf3424b14b3cb8addc7fe708cd2636d306b72880d6ad13",
+      "matches": true
+    }
+  },
+  "files": [
+    {
+      "path": "error_screen.bundle.js",
+      "url": "https://app-polytrack.kodub.com/0.5.2/error_screen.bundle.js",
+      "status": 200,
+      "bytes": 6398,
+      "contentType": "text/javascript",
+      "sha256": "74b2d8455a0fda6cc3ecc994ec8aebb3c33285f36af4ad1a2330343f7396abb3"
+    },
+    {
+      "path": "forced_square.json",
+      "url": "https://app-polytrack.kodub.com/0.5.2/forced_square.json",
+      "status": 200,
+      "bytes": 47132,
+      "contentType": "application/json",
+      "sha256": "5978fb220f0eb11cb1720529b5e2e2ed368909a18582865db81802987895e532"
+    },
+    {
+      "path": "forced_square.ttf",
+      "url": "https://app-polytrack.kodub.com/0.5.2/forced_square.ttf",
+      "status": 200,
+      "bytes": 50276,
+      "contentType": "font/ttf",
+      "sha256": "2e027ba6b97588d9a3e433fba26ce8de9bb2914b166bedb4b857692f06e53ebb"
+    },
+    {
+      "path": "forced_square.woff",
+      "url": "https://app-polytrack.kodub.com/0.5.2/forced_square.woff",
+      "status": 200,
+      "bytes": 17268,
+      "contentType": "font/woff",
+      "sha256": "a2d491cc7cc19244296abfc8eecbef2eebef28af166065c766fb99fbc848185f"
+    },
+    {
+      "path": "forced_square.woff2",
+      "url": "https://app-polytrack.kodub.com/0.5.2/forced_square.woff2",
+      "status": 200,
+      "bytes": 16128,
+      "contentType": "font/woff2",
+      "sha256": "2fba4288f7a8ab5d5204f9b3ba714f114223c2d1aab71f1249d3af6ace0bac3d"
+    },
+    {
+      "path": "images/apply.svg",
+      "url": "https://app-polytrack.kodub.com/0.5.2/images/apply.svg",
+      "status": 200,
+      "bytes": 185,
+      "contentType": "image/svg+xml",
+      "sha256": "38c2e4b1662a3b9c8662fec4cf8540067112623e423bb2fcaa2add48627cd776"
+    },
+    {
+      "path": "images/arrow_down.svg",
+      "url": "https://app-polytrack.kodub.com/0.5.2/images/arrow_down.svg",
+      "status": 200,
+      "bytes": 139,
+      "contentType": "image/svg+xml",
+      "sha256": "b75c20feb082bc0b6ec056d3972232f86f68284bafaab2e75fa3d42b40060c32"
+    },
+    {
+      "path": "images/arrow_left.svg",
+      "url": "https://app-polytrack.kodub.com/0.5.2/images/arrow_left.svg",
+      "status": 200,
+      "bytes": 137,
+      "contentType": "image/svg+xml",
+      "sha256": "2ef70dc9a002d618343aa4715956bdcd40cd2eec1ed94bcd9f3ffab0e78d2a81"
+    },
+    {
+      "path": "images/arrow_right.svg",
+      "url": "https://app-polytrack.kodub.com/0.5.2/images/arrow_right.svg",
+      "status": 200,
+      "bytes": 139,
+      "contentType": "image/svg+xml",
+      "sha256": "fed3e9d6cbf5d9648ad150266dd29a9b5dfa860c9fc677d38477c995e06b1d9b"
+    },
+    {
+      "path": "images/arrow_up.svg",
+      "url": "https://app-polytrack.kodub.com/0.5.2/images/arrow_up.svg",
+      "status": 200,
+      "bytes": 138,
+      "contentType": "image/svg+xml",
+      "sha256": "68d5b05afef241bf0df4c3dc916e1baf524e665949c6ad6420fc5b6caa2523fb"
+    },
+    {
+      "path": "images/back.svg",
+      "url": "https://app-polytrack.kodub.com/0.5.2/images/back.svg",
+      "status": 200,
+      "bytes": 1278,
+      "contentType": "image/svg+xml",
+      "sha256": "707f8ced5eb8ca9c03027d543ad026b697843b53871f4b88595a372676eb502d"
+    },
+    {
+      "path": "images/cancel.svg",
+      "url": "https://app-polytrack.kodub.com/0.5.2/images/cancel.svg",
+      "status": 200,
+      "bytes": 258,
+      "contentType": "image/svg+xml",
+      "sha256": "fbc92862f4c49b4bce54897ca7ea2a30af052a66948ee29e9324531e03dc1dd4"
+    },
+    {
+      "path": "images/car_stripe.svg",
+      "url": "https://app-polytrack.kodub.com/0.5.2/images/car_stripe.svg",
+      "status": 200,
+      "bytes": 3727,
+      "contentType": "image/svg+xml",
+      "sha256": "612fba25b2bfd02f26d80d02aadfa0e2c09037474a484db86088735c7bf9b242"
+    },
+    {
+      "path": "images/car_thumbnail_placeholder.png",
+      "url": "https://app-polytrack.kodub.com/0.5.2/images/car_thumbnail_placeholder.png",
+      "status": 200,
+      "bytes": 2756,
+      "contentType": "image/png",
+      "sha256": "036fbcb7f453cb3d33231d468e2f263b271a3c58d9d713d57e99d7a142053017"
+    },
+    {
+      "path": "images/checkmark.svg",
+      "url": "https://app-polytrack.kodub.com/0.5.2/images/checkmark.svg",
+      "status": 200,
+      "bytes": 180,
+      "contentType": "image/svg+xml",
+      "sha256": "13d9c4efd105335318f96fedaf61310f998701b70e049cb2ff7985d79aebd3fa"
+    },
+    {
+      "path": "images/checkpoint.svg",
+      "url": "https://app-polytrack.kodub.com/0.5.2/images/checkpoint.svg",
+      "status": 200,
+      "bytes": 531,
+      "contentType": "image/svg+xml",
+      "sha256": "b3f1c5479097095cc9200524c436df05608a28ff87f91a682938a6f19f9bfd76"
+    },
+    {
+      "path": "images/clouds.jpg",
+      "url": "https://app-polytrack.kodub.com/0.5.2/images/clouds.jpg",
+      "status": 200,
+      "bytes": 322867,
+      "contentType": "image/jpeg",
+      "sha256": "cbaf577306d6a23c8725db73a734befbf81d67e1a68fecdbdfdb9bc1befe7ef8"
+    },
+    {
+      "path": "images/community_tracks.jpg",
+      "url": "https://app-polytrack.kodub.com/0.5.2/images/community_tracks.jpg",
+      "status": 200,
+      "bytes": 65520,
+      "contentType": "image/jpeg",
+      "sha256": "8750042dfef0470ecf3779a574f0b9b48c2caa0b9a119c04d602cfa55c09def1"
+    },
+    {
+      "path": "images/copy.svg",
+      "url": "https://app-polytrack.kodub.com/0.5.2/images/copy.svg",
+      "status": 200,
+      "bytes": 1266,
+      "contentType": "image/svg+xml",
+      "sha256": "4c044a10e4129f2ba022fec309ce7b230dc30f46008faad2f826f603fb143e36"
+    },
+    {
+      "path": "images/custom_tracks.jpg",
+      "url": "https://app-polytrack.kodub.com/0.5.2/images/custom_tracks.jpg",
+      "status": 200,
+      "bytes": 32017,
+      "contentType": "image/jpeg",
+      "sha256": "299961f6453e6b9b01817591d2325471b232189a26e09ae0e8ffd7d239d0a131"
+    },
+    {
+      "path": "images/customize.svg",
+      "url": "https://app-polytrack.kodub.com/0.5.2/images/customize.svg",
+      "status": 200,
+      "bytes": 4314,
+      "contentType": "image/svg+xml",
+      "sha256": "4e774c2c24e8a3b0db05804e3717e2cf3e96b6522c272241c842718022b2624b"
+    },
+    {
+      "path": "images/delete.svg",
+      "url": "https://app-polytrack.kodub.com/0.5.2/images/delete.svg",
+      "status": 200,
+      "bytes": 444,
+      "contentType": "image/svg+xml",
+      "sha256": "1708d9e6e3a0f0e6f47c981e7ed588e6cb7a2f96da91f6b864867d4d3c4b0128"
+    },
+    {
+      "path": "images/desert.svg",
+      "url": "https://app-polytrack.kodub.com/0.5.2/images/desert.svg",
+      "status": 200,
+      "bytes": 1238,
+      "contentType": "image/svg+xml",
+      "sha256": "9c3f29b20d7785260d94cb2db6c511da0086ee6ab1fd07a001326def945f6cd8"
+    },
+    {
+      "path": "images/desert_colored.svg",
+      "url": "https://app-polytrack.kodub.com/0.5.2/images/desert_colored.svg",
+      "status": 200,
+      "bytes": 1241,
+      "contentType": "image/svg+xml",
+      "sha256": "edfec946f602ddfeb89cbed0e07572a003e081b7ba51b7ebd5bc4441070dcdda"
+    },
+    {
+      "path": "images/discord.svg",
+      "url": "https://app-polytrack.kodub.com/0.5.2/images/discord.svg",
+      "status": 200,
+      "bytes": 3720,
+      "contentType": "image/svg+xml",
+      "sha256": "17a9b69cebfe8c450961f64ba3da1e095a034a7cc1f0ea384b3b1a2b01128371"
+    },
+    {
+      "path": "images/editor.svg",
+      "url": "https://app-polytrack.kodub.com/0.5.2/images/editor.svg",
+      "status": 200,
+      "bytes": 2496,
+      "contentType": "image/svg+xml",
+      "sha256": "55d706bea439f42d16b8f8a87871f84557d0f80e87165fd9557ce4cdf8f13cd1"
+    },
+    {
+      "path": "images/empty.svg",
+      "url": "https://app-polytrack.kodub.com/0.5.2/images/empty.svg",
+      "status": 200,
+      "bytes": 375,
+      "contentType": "image/svg+xml",
+      "sha256": "19d866d4bb56a8b7be724ffbb9107053317a39096e24b694ebd5fe2489d61729"
+    },
+    {
+      "path": "images/erase.svg",
+      "url": "https://app-polytrack.kodub.com/0.5.2/images/erase.svg",
+      "status": 200,
+      "bytes": 1852,
+      "contentType": "image/svg+xml",
+      "sha256": "204312a1068d9df99e04dfed649255ecd184b41180b14bb15245829487771f91"
+    },
+    {
+      "path": "images/export.svg",
+      "url": "https://app-polytrack.kodub.com/0.5.2/images/export.svg",
+      "status": 200,
+      "bytes": 1408,
+      "contentType": "image/svg+xml",
+      "sha256": "bbd1afe74444e9b4bed1119ff1b1600f91fb0ac2e3e50fd50a5e81488d9a7735"
+    },
+    {
+      "path": "images/fullscreen.svg",
+      "url": "https://app-polytrack.kodub.com/0.5.2/images/fullscreen.svg",
+      "status": 200,
+      "bytes": 274,
+      "contentType": "image/svg+xml",
+      "sha256": "a4306c1ab67535047a2e2b0fb893901f3388f79c56f7e4590099273114772573"
+    },
+    {
+      "path": "images/grid_large.svg",
+      "url": "https://app-polytrack.kodub.com/0.5.2/images/grid_large.svg",
+      "status": 200,
+      "bytes": 658,
+      "contentType": "image/svg+xml",
+      "sha256": "9f40f340631e1a6f89709bcb3249930816c766f5e781c88155b4cc04c8d70c35"
+    },
+    {
+      "path": "images/grid_small.svg",
+      "url": "https://app-polytrack.kodub.com/0.5.2/images/grid_small.svg",
+      "status": 200,
+      "bytes": 890,
+      "contentType": "image/svg+xml",
+      "sha256": "d98e1bbd0e238982aa1f10d527af35f344a4ed72eda4b375fe5ca4f14b496ff2"
+    },
+    {
+      "path": "images/helmet.svg",
+      "url": "https://app-polytrack.kodub.com/0.5.2/images/helmet.svg",
+      "status": 200,
+      "bytes": 6715,
+      "contentType": "image/svg+xml",
+      "sha256": "3f866e53db0c4b8d355f156a70bb7be931a5d131bfb2cdcd9ce4fe8b74553201"
+    },
+    {
+      "path": "images/help.svg",
+      "url": "https://app-polytrack.kodub.com/0.5.2/images/help.svg",
+      "status": 200,
+      "bytes": 1082,
+      "contentType": "image/svg+xml",
+      "sha256": "5e369c70cf0c8c7302aa2e26297799904037a7de1287db6939d04137c2dd5d52"
+    },
+    {
+      "path": "images/icon.svg",
+      "url": "https://app-polytrack.kodub.com/0.5.2/images/icon.svg",
+      "status": 200,
+      "bytes": 573,
+      "contentType": "image/svg+xml",
+      "sha256": "5b7f64ca659d1d5a1e3652fb9540dd96119be4cc9fb8c33ea1801a96dc63972c"
+    },
+    {
+      "path": "images/import.svg",
+      "url": "https://app-polytrack.kodub.com/0.5.2/images/import.svg",
+      "status": 200,
+      "bytes": 1393,
+      "contentType": "image/svg+xml",
+      "sha256": "5698c9b6a79a344cc7b45150b838ea0f60ebd66281b5758319eae4a4fd6a3cc1"
+    },
+    {
+      "path": "images/load.svg",
+      "url": "https://app-polytrack.kodub.com/0.5.2/images/load.svg",
+      "status": 200,
+      "bytes": 1304,
+      "contentType": "image/svg+xml",
+      "sha256": "0fe2f41066e8fd8a96f787c023958494eab8e3b8434647b1171a0987c1ac16cb"
+    },
+    {
+      "path": "images/logo.svg",
+      "url": "https://app-polytrack.kodub.com/0.5.2/images/logo.svg",
+      "status": 200,
+      "bytes": 6911,
+      "contentType": "image/svg+xml",
+      "sha256": "a9e97f09421f50d8899ebbb525f7dbfc50c9dd1e6920e9cfc1a051d96c764d7e"
+    },
+    {
+      "path": "images/official_tracks.jpg",
+      "url": "https://app-polytrack.kodub.com/0.5.2/images/official_tracks.jpg",
+      "status": 200,
+      "bytes": 38124,
+      "contentType": "image/jpeg",
+      "sha256": "dd78ee25a098aaaa991863271ae64331442237f544b82c30c8370c8baa2b4818"
+    },
+    {
+      "path": "images/overlapping_disabled.svg",
+      "url": "https://app-polytrack.kodub.com/0.5.2/images/overlapping_disabled.svg",
+      "status": 200,
+      "bytes": 649,
+      "contentType": "image/svg+xml",
+      "sha256": "52a45f1a994ffdf591385fc8697d78f3aa386ad224ab0eac181624387332b179"
+    },
+    {
+      "path": "images/overlapping_enabled.svg",
+      "url": "https://app-polytrack.kodub.com/0.5.2/images/overlapping_enabled.svg",
+      "status": 200,
+      "bytes": 677,
+      "contentType": "image/svg+xml",
+      "sha256": "98355c1f7cccf4ccd266faa3a72c10bba2a66b81c3cd825dc2d9fbde25b1035e"
+    },
+    {
+      "path": "images/pause.svg",
+      "url": "https://app-polytrack.kodub.com/0.5.2/images/pause.svg",
+      "status": 200,
+      "bytes": 200,
+      "contentType": "image/svg+xml",
+      "sha256": "ab82626e3196b1f339fb57ca49ad9cd8f27c2b6fcc0eea6822016c147b553006"
+    },
+    {
+      "path": "images/pending.svg",
+      "url": "https://app-polytrack.kodub.com/0.5.2/images/pending.svg",
+      "status": 200,
+      "bytes": 208,
+      "contentType": "image/svg+xml",
+      "sha256": "2376cdfc60b45a8441d4c8396307053224ae5ed9a143efa90f94f0cb55083276"
+    },
+    {
+      "path": "images/pin.svg",
+      "url": "https://app-polytrack.kodub.com/0.5.2/images/pin.svg",
+      "status": 200,
+      "bytes": 294,
+      "contentType": "image/svg+xml",
+      "sha256": "5ca1a8ed88c6b84c188f47d0fb9c05e97d42ad8c7ab7f909bb134f4bfc4d76e1"
+    },
+    {
+      "path": "images/play.svg",
+      "url": "https://app-polytrack.kodub.com/0.5.2/images/play.svg",
+      "status": 200,
+      "bytes": 1581,
+      "contentType": "image/svg+xml",
+      "sha256": "fd48ef2b1f2b5aed116351d123b16840f15aefa63cb24d6e2836893dcfca9633"
+    },
+    {
+      "path": "images/preview.svg",
+      "url": "https://app-polytrack.kodub.com/0.5.2/images/preview.svg",
+      "status": 200,
+      "bytes": 249,
+      "contentType": "image/svg+xml",
+      "sha256": "6f3bff58a3a083f7db7464df713df13f0f122388317849aa4eb49e9707bd9bbf"
+    },
+    {
+      "path": "images/quit.svg",
+      "url": "https://app-polytrack.kodub.com/0.5.2/images/quit.svg",
+      "status": 200,
+      "bytes": 227,
+      "contentType": "image/svg+xml",
+      "sha256": "59f0195c73db8a1c9afefbca31ad42ea151308e60cf88f4a71f5416ebbfc16fe"
+    },
+    {
+      "path": "images/random.svg",
+      "url": "https://app-polytrack.kodub.com/0.5.2/images/random.svg",
+      "status": 200,
+      "bytes": 3600,
+      "contentType": "image/svg+xml",
+      "sha256": "280b323183c8d2d24f288ece26faa3b83ab6395b1d1ca6d5121b88ad8ca870d1"
+    },
+    {
+      "path": "images/redo.svg",
+      "url": "https://app-polytrack.kodub.com/0.5.2/images/redo.svg",
+      "status": 200,
+      "bytes": 249,
+      "contentType": "image/svg+xml",
+      "sha256": "9a4e6c06eaa49e52e68f40c650af8e1e354e985507226e85cd72a51ae3e17e77"
+    },
+    {
+      "path": "images/reset.svg",
+      "url": "https://app-polytrack.kodub.com/0.5.2/images/reset.svg",
+      "status": 200,
+      "bytes": 383,
+      "contentType": "image/svg+xml",
+      "sha256": "ec9c7bd251f106739ec8cce23450b04628854e6922d3493fe4264d99681b6cd1"
+    },
+    {
+      "path": "images/reset_settings.svg",
+      "url": "https://app-polytrack.kodub.com/0.5.2/images/reset_settings.svg",
+      "status": 200,
+      "bytes": 1115,
+      "contentType": "image/svg+xml",
+      "sha256": "945739a1068109a7c96d444da51b42be5dcb6578c42905436ceb84d5fbd842c0"
+    },
+    {
+      "path": "images/rotate.svg",
+      "url": "https://app-polytrack.kodub.com/0.5.2/images/rotate.svg",
+      "status": 200,
+      "bytes": 574,
+      "contentType": "image/svg+xml",
+      "sha256": "8f6d9247dca89bfa22c1c92863029734c6d14f2419946b74d692d3ca632a42fb"
+    },
+    {
+      "path": "images/rotation_axis_x_negative.svg",
+      "url": "https://app-polytrack.kodub.com/0.5.2/images/rotation_axis_x_negative.svg",
+      "status": 200,
+      "bytes": 3419,
+      "contentType": "image/svg+xml",
+      "sha256": "410c8c80f1c05da953a263f29475bf637f694ed0b1f7e01c94823195db291e57"
+    },
+    {
+      "path": "images/rotation_axis_x_positive.svg",
+      "url": "https://app-polytrack.kodub.com/0.5.2/images/rotation_axis_x_positive.svg",
+      "status": 200,
+      "bytes": 3422,
+      "contentType": "image/svg+xml",
+      "sha256": "240deab9e87797cc070c21e9032cb6bce950feccabb09646aabd946493dd4958"
+    },
+    {
+      "path": "images/rotation_axis_y_negative.svg",
+      "url": "https://app-polytrack.kodub.com/0.5.2/images/rotation_axis_y_negative.svg",
+      "status": 200,
+      "bytes": 3422,
+      "contentType": "image/svg+xml",
+      "sha256": "dfae7fb7d8143cc0a74be85d0fe98363657297ee8626851f93df5597a6319adc"
+    },
+    {
+      "path": "images/rotation_axis_y_positive.svg",
+      "url": "https://app-polytrack.kodub.com/0.5.2/images/rotation_axis_y_positive.svg",
+      "status": 200,
+      "bytes": 3422,
+      "contentType": "image/svg+xml",
+      "sha256": "c0a239b876ef104d3c7c40cb9a2cdce415368caf5d7798166a0586150b48655a"
+    },
+    {
+      "path": "images/rotation_axis_z_negative.svg",
+      "url": "https://app-polytrack.kodub.com/0.5.2/images/rotation_axis_z_negative.svg",
+      "status": 200,
+      "bytes": 3419,
+      "contentType": "image/svg+xml",
+      "sha256": "d26fa0998c108070552d8a8cf91b9a461723f3e855c81163bd31fa441060422a"
+    },
+    {
+      "path": "images/rotation_axis_z_positive.svg",
+      "url": "https://app-polytrack.kodub.com/0.5.2/images/rotation_axis_z_positive.svg",
+      "status": 200,
+      "bytes": 3425,
+      "contentType": "image/svg+xml",
+      "sha256": "5256c22a0d726f7e079bd539891ec24310a5837f4147dadae6944983b5dd2b8e"
+    },
+    {
+      "path": "images/save.svg",
+      "url": "https://app-polytrack.kodub.com/0.5.2/images/save.svg",
+      "status": 200,
+      "bytes": 210,
+      "contentType": "image/svg+xml",
+      "sha256": "d4a833cfaa9b2663ecc79e50761bce8d6254f51fe45b7d33f0224c1b22ab9645"
+    },
+    {
+      "path": "images/search.svg",
+      "url": "https://app-polytrack.kodub.com/0.5.2/images/search.svg",
+      "status": 200,
+      "bytes": 337,
+      "contentType": "image/svg+xml",
+      "sha256": "d5f512d52f3650b6c5c73c582954931aa571387a45c29351a80b50d648814fdb"
+    },
+    {
+      "path": "images/settings.svg",
+      "url": "https://app-polytrack.kodub.com/0.5.2/images/settings.svg",
+      "status": 200,
+      "bytes": 785,
+      "contentType": "image/svg+xml",
+      "sha256": "e507ccf25b19892565989f2241e42f38b2a9db8781812a7f191e2edd1a7394ab"
+    },
+    {
+      "path": "images/share.svg",
+      "url": "https://app-polytrack.kodub.com/0.5.2/images/share.svg",
+      "status": 200,
+      "bytes": 525,
+      "contentType": "image/svg+xml",
+      "sha256": "7a4b632784c1df660ba2a7151a9597cd50dbfb868eef022a8b1b98e0474dc68c"
+    },
+    {
+      "path": "images/smoke.png",
+      "url": "https://app-polytrack.kodub.com/0.5.2/images/smoke.png",
+      "status": 200,
+      "bytes": 30359,
+      "contentType": "image/png",
+      "sha256": "f59048238d5767cdf1ce629ccb36fc847342a2b2a6723b084a5e584c26f91d92"
+    },
+    {
+      "path": "images/state_invalid.svg",
+      "url": "https://app-polytrack.kodub.com/0.5.2/images/state_invalid.svg",
+      "status": 200,
+      "bytes": 356,
+      "contentType": "image/svg+xml",
+      "sha256": "089ab6a8b6cade11d4d6a43772c6164670ab92df8d7e41581dfa155b0c08f417"
+    },
+    {
+      "path": "images/state_pending.svg",
+      "url": "https://app-polytrack.kodub.com/0.5.2/images/state_pending.svg",
+      "status": 200,
+      "bytes": 208,
+      "contentType": "image/svg+xml",
+      "sha256": "3c9ae32c0104ac727509e7fce0211ceba101616e0b1ceed68d63c0f1efed7a45"
+    },
+    {
+      "path": "images/state_verified.svg",
+      "url": "https://app-polytrack.kodub.com/0.5.2/images/state_verified.svg",
+      "status": 200,
+      "bytes": 271,
+      "contentType": "image/svg+xml",
+      "sha256": "4b27eb6caffda85b949209f618557bf7f6b46920286db623292cdd1888eb4793"
+    },
+    {
+      "path": "images/summer.svg",
+      "url": "https://app-polytrack.kodub.com/0.5.2/images/summer.svg",
+      "status": 200,
+      "bytes": 210,
+      "contentType": "image/svg+xml",
+      "sha256": "f398eff9e33bb91d1e0a4c239bb3980654884f6d2a228f8853a4064f56da2c63"
+    },
+    {
+      "path": "images/test.svg",
+      "url": "https://app-polytrack.kodub.com/0.5.2/images/test.svg",
+      "status": 200,
+      "bytes": 531,
+      "contentType": "image/svg+xml",
+      "sha256": "95b533bf2109e479456dc47fece13b1c572eb15a7d5e86005ac9b224712ce111"
+    },
+    {
+      "path": "images/timer.svg",
+      "url": "https://app-polytrack.kodub.com/0.5.2/images/timer.svg",
+      "status": 200,
+      "bytes": 493,
+      "contentType": "image/svg+xml",
+      "sha256": "f8f5f799389a0ce6d6298057aac1f3a6f3c4470cc0e6ec6da4f81b45630cd83a"
+    },
+    {
+      "path": "images/trophy.svg",
+      "url": "https://app-polytrack.kodub.com/0.5.2/images/trophy.svg",
+      "status": 200,
+      "bytes": 689,
+      "contentType": "image/svg+xml",
+      "sha256": "308728b3592f40d515034fa453953a3e8c61ffe11a965a4dd8a8c558afe54fc9"
+    },
+    {
+      "path": "images/undo.svg",
+      "url": "https://app-polytrack.kodub.com/0.5.2/images/undo.svg",
+      "status": 200,
+      "bytes": 247,
+      "contentType": "image/svg+xml",
+      "sha256": "eab10ab57dd6208727210897af3109e157b95211cdc42a0d91e246af2ecffe30"
+    },
+    {
+      "path": "images/verified.svg",
+      "url": "https://app-polytrack.kodub.com/0.5.2/images/verified.svg",
+      "status": 200,
+      "bytes": 262,
+      "contentType": "image/svg+xml",
+      "sha256": "889c3563b60b8524414d871450d9c3209e30cdcfdfa0949f86dca665c1decd1a"
+    },
+    {
+      "path": "images/windowed.svg",
+      "url": "https://app-polytrack.kodub.com/0.5.2/images/windowed.svg",
+      "status": 200,
+      "bytes": 277,
+      "contentType": "image/svg+xml",
+      "sha256": "573c933751efee9759fea91b4330414fd121a28e81df9789b0c8a467697d02df"
+    },
+    {
+      "path": "images/winter.svg",
+      "url": "https://app-polytrack.kodub.com/0.5.2/images/winter.svg",
+      "status": 200,
+      "bytes": 778,
+      "contentType": "image/svg+xml",
+      "sha256": "332666ddd24fc16dea3315f0610567bdb88b66c69a86434344e557084500cc3b"
+    },
+    {
+      "path": "images/winter_colored.svg",
+      "url": "https://app-polytrack.kodub.com/0.5.2/images/winter_colored.svg",
+      "status": 200,
+      "bytes": 781,
+      "contentType": "image/svg+xml",
+      "sha256": "3bb1df7f388ac1d94d3b52f8b6191175a3e7a84f45dca52d387f6272ed080104"
+    },
+    {
+      "path": "index.html",
+      "url": "https://app-polytrack.kodub.com/0.5.2/",
+      "status": 200,
+      "bytes": 702,
+      "contentType": "text/html; charset=utf-8",
+      "sha256": "9b7cecdd546a5eca1ed440023f64fb485fdec07cd29a3b6b10431cfa3fcd3ad0"
+    },
+    {
+      "path": "lib/ammo.wasm.js",
+      "url": "https://app-polytrack.kodub.com/0.5.2/lib/ammo.wasm.js",
+      "status": 200,
+      "bytes": 442338,
+      "contentType": "text/javascript",
+      "sha256": "7c7a01632e0f5d9e6ec0186102886de2baec34f8ce1553df7ef7f7f1cef1338e"
+    },
+    {
+      "path": "lib/ammo.wasm.wasm",
+      "url": "https://app-polytrack.kodub.com/0.5.2/lib/ammo.wasm.wasm",
+      "status": 200,
+      "bytes": 747690,
+      "contentType": "application/wasm",
+      "sha256": "a73b547ed4289aa174bf3424b14b3cb8addc7fe708cd2636d306b72880d6ad13"
+    },
+    {
+      "path": "main.bundle.js",
+      "url": "https://app-polytrack.kodub.com/0.5.2/main.bundle.js",
+      "status": 200,
+      "bytes": 1651128,
+      "contentType": "text/javascript",
+      "sha256": "5df1e8825b5c7c838a9b462d17faa6f75ea14e09496db81424b1c90b45b2995a"
+    },
+    {
+      "path": "manifest.json",
+      "url": "https://app-polytrack.kodub.com/0.5.2/manifest.json",
+      "status": 200,
+      "bytes": 354,
+      "contentType": "application/json",
+      "sha256": "c6ca1d34b0073ca79e7b5a922c7196b009bf20901a39b9912421a791aee52f98"
+    },
+    {
+      "path": "simulation_worker.bundle.js",
+      "url": "https://app-polytrack.kodub.com/0.5.2/simulation_worker.bundle.js",
+      "status": 200,
+      "bytes": 843389,
+      "contentType": "text/javascript",
+      "sha256": "cf5df51f54475892d7d0a693f205905a358a94a6698576896d326c4b5d9462d8"
+    }
+  ]
+}

@@ -1,0 +1,486 @@
+{
+  "downloaded": 110,
+  "failed": 120,
+  "fail": [
+    {
+      "path": "90_reset.track",
+      "error": "HTTP Error 404: Not Found"
+    },
+    {
+      "path": "anubis.track",
+      "error": "HTTP Error 404: Not Found"
+    },
+    {
+      "path": "apply.svg",
+      "error": "HTTP Error 404: Not Found"
+    },
+    {
+      "path": "arabica.track",
+      "error": "HTTP Error 404: Not Found"
+    },
+    {
+      "path": "arrow_down.svg",
+      "error": "HTTP Error 404: Not Found"
+    },
+    {
+      "path": "arrow_left.svg",
+      "error": "HTTP Error 404: Not Found"
+    },
+    {
+      "path": "arrow_right.svg",
+      "error": "HTTP Error 404: Not Found"
+    },
+    {
+      "path": "arrow_up.svg",
+      "error": "HTTP Error 404: Not Found"
+    },
+    {
+      "path": "asguardia.track",
+      "error": "HTTP Error 404: Not Found"
+    },
+    {
+      "path": "back.svg",
+      "error": "HTTP Error 404: Not Found"
+    },
+    {
+      "path": "cancel.svg",
+      "error": "HTTP Error 404: Not Found"
+    },
+    {
+      "path": "car_stripe.svg",
+      "error": "HTTP Error 404: Not Found"
+    },
+    {
+      "path": "car_thumbnail_placeholder.png",
+      "error": "HTTP Error 404: Not Found"
+    },
+    {
+      "path": "checkmark.svg",
+      "error": "HTTP Error 404: Not Found"
+    },
+    {
+      "path": "checkpoint.svg",
+      "error": "HTTP Error 404: Not Found"
+    },
+    {
+      "path": "clay_temples.track",
+      "error": "HTTP Error 404: Not Found"
+    },
+    {
+      "path": "clouds.jpg",
+      "error": "HTTP Error 404: Not Found"
+    },
+    {
+      "path": "cogware.track",
+      "error": "HTTP Error 404: Not Found"
+    },
+    {
+      "path": "community_tracks.jpg",
+      "error": "HTTP Error 404: Not Found"
+    },
+    {
+      "path": "concrete_jungle.track",
+      "error": "HTTP Error 404: Not Found"
+    },
+    {
+      "path": "copy.svg",
+      "error": "HTTP Error 404: Not Found"
+    },
+    {
+      "path": "custom_tracks.jpg",
+      "error": "HTTP Error 404: Not Found"
+    },
+    {
+      "path": "customize.svg",
+      "error": "HTTP Error 404: Not Found"
+    },
+    {
+      "path": "delete.svg",
+      "error": "HTTP Error 404: Not Found"
+    },
+    {
+      "path": "desert.svg",
+      "error": "HTTP Error 404: Not Found"
+    },
+    {
+      "path": "desert1.track",
+      "error": "HTTP Error 404: Not Found"
+    },
+    {
+      "path": "desert2.track",
+      "error": "HTTP Error 404: Not Found"
+    },
+    {
+      "path": "desert3.track",
+      "error": "HTTP Error 404: Not Found"
+    },
+    {
+      "path": "desert4.track",
+      "error": "HTTP Error 404: Not Found"
+    },
+    {
+      "path": "desert_colored.svg",
+      "error": "HTTP Error 404: Not Found"
+    },
+    {
+      "path": "desert_stallion.track",
+      "error": "HTTP Error 404: Not Found"
+    },
+    {
+      "path": "discord.svg",
+      "error": "HTTP Error 404: Not Found"
+    },
+    {
+      "path": "draco_decoder.js",
+      "error": "HTTP Error 404: Not Found"
+    },
+    {
+      "path": "draco_decoder.wasm",
+      "error": "HTTP Error 404: Not Found"
+    },
+    {
+      "path": "draco_wasm_wrapper.js",
+      "error": "HTTP Error 404: Not Found"
+    },
+    {
+      "path": "editor.svg",
+      "error": "HTTP Error 404: Not Found"
+    },
+    {
+      "path": "empty.svg",
+      "error": "HTTP Error 404: Not Found"
+    },
+    {
+      "path": "erase.svg",
+      "error": "HTTP Error 404: Not Found"
+    },
+    {
+      "path": "export.svg",
+      "error": "HTTP Error 404: Not Found"
+    },
+    {
+      "path": "flying_dreams.track",
+      "error": "HTTP Error 404: Not Found"
+    },
+    {
+      "path": "fractured_shore.track",
+      "error": "HTTP Error 404: Not Found"
+    },
+    {
+      "path": "frozen_in_time.track",
+      "error": "HTTP Error 404: Not Found"
+    },
+    {
+      "path": "fullscreen.svg",
+      "error": "HTTP Error 404: Not Found"
+    },
+    {
+      "path": "ghost_city.track",
+      "error": "HTTP Error 404: Not Found"
+    },
+    {
+      "path": "grid_large.svg",
+      "error": "HTTP Error 404: Not Found"
+    },
+    {
+      "path": "grid_small.svg",
+      "error": "HTTP Error 404: Not Found"
+    },
+    {
+      "path": "helmet.svg",
+      "error": "HTTP Error 404: Not Found"
+    },
+    {
+      "path": "help.svg",
+      "error": "HTTP Error 404: Not Found"
+    },
+    {
+      "path": "hyperions_sanctuary.track",
+      "error": "HTTP Error 404: Not Found"
+    },
+    {
+      "path": "icon.svg",
+      "error": "HTTP Error 404: Not Found"
+    },
+    {
+      "path": "import.svg",
+      "error": "HTTP Error 404: Not Found"
+    },
+    {
+      "path": "joenail_jones.track",
+      "error": "HTTP Error 404: Not Found"
+    },
+    {
+      "path": "land_of_the_rising_sun.track",
+      "error": "HTTP Error 404: Not Found"
+    },
+    {
+      "path": "las_calles.track",
+      "error": "HTTP Error 404: Not Found"
+    },
+    {
+      "path": "last_remnant.track",
+      "error": "HTTP Error 404: Not Found"
+    },
+    {
+      "path": "launch_control.track",
+      "error": "HTTP Error 404: Not Found"
+    },
+    {
+      "path": "load.svg",
+      "error": "HTTP Error 404: Not Found"
+    },
+    {
+      "path": "logo.svg",
+      "error": "HTTP Error 404: Not Found"
+    },
+    {
+      "path": "lu_muvimento.track",
+      "error": "HTTP Error 404: Not Found"
+    },
+    {
+      "path": "malformations.track",
+      "error": "HTTP Error 404: Not Found"
+    },
+    {
+      "path": "midas_metropolis.track",
+      "error": "HTTP Error 404: Not Found"
+    },
+    {
+      "path": "mos_espa.track",
+      "error": "HTTP Error 404: Not Found"
+    },
+    {
+      "path": "natsujo.track",
+      "error": "HTTP Error 404: Not Found"
+    },
+    {
+      "path": "official_tracks.jpg",
+      "error": "HTTP Error 404: Not Found"
+    },
+    {
+      "path": "opal_place_ii.track",
+      "error": "HTTP Error 404: Not Found"
+    },
+    {
+      "path": "overlapping_disabled.svg",
+      "error": "HTTP Error 404: Not Found"
+    },
+    {
+      "path": "overlapping_enabled.svg",
+      "error": "HTTP Error 404: Not Found"
+    },
+    {
+      "path": "pause.svg",
+      "error": "HTTP Error 404: Not Found"
+    },
+    {
+      "path": "pending.svg",
+      "error": "HTTP Error 404: Not Found"
+    },
+    {
+      "path": "pin.svg",
+      "error": "HTTP Error 404: Not Found"
+    },
+    {
+      "path": "play.svg",
+      "error": "HTTP Error 404: Not Found"
+    },
+    {
+      "path": "preview.svg",
+      "error": "HTTP Error 404: Not Found"
+    },
+    {
+      "path": "quit.svg",
+      "error": "HTTP Error 404: Not Found"
+    },
+    {
+      "path": "random.svg",
+      "error": "HTTP Error 404: Not Found"
+    },
+    {
+      "path": "re_akina.track",
+      "error": "HTTP Error 404: Not Found"
+    },
+    {
+      "path": "redo.svg",
+      "error": "HTTP Error 404: Not Found"
+    },
+    {
+      "path": "reset.svg",
+      "error": "HTTP Error 404: Not Found"
+    },
+    {
+      "path": "reset_settings.svg",
+      "error": "HTTP Error 404: Not Found"
+    },
+    {
+      "path": "rotate.svg",
+      "error": "HTTP Error 404: Not Found"
+    },
+    {
+      "path": "rotation_axis_x_negative.svg",
+      "error": "HTTP Error 404: Not Found"
+    },
+    {
+      "path": "rotation_axis_x_positive.svg",
+      "error": "HTTP Error 404: Not Found"
+    },
+    {
+      "path": "rotation_axis_y_negative.svg",
+      "error": "HTTP Error 404: Not Found"
+    },
+    {
+      "path": "rotation_axis_y_positive.svg",
+      "error": "HTTP Error 404: Not Found"
+    },
+    {
+      "path": "rotation_axis_z_negative.svg",
+      "error": "HTTP Error 404: Not Found"
+    },
+    {
+      "path": "rotation_axis_z_positive.svg",
+      "error": "HTTP Error 404: Not Found"
+    },
+    {
+      "path": "sandline_ultimatum.track",
+      "error": "HTTP Error 404: Not Found"
+    },
+    {
+      "path": "save.svg",
+      "error": "HTTP Error 404: Not Found"
+    },
+    {
+      "path": "search.svg",
+      "error": "HTTP Error 404: Not Found"
+    },
+    {
+      "path": "settings.svg",
+      "error": "HTTP Error 404: Not Found"
+    },
+    {
+      "path": "share.svg",
+      "error": "HTTP Error 404: Not Found"
+    },
+    {
+      "path": "shrouded_oasis.track",
+      "error": "HTTP Error 404: Not Found"
+    },
+    {
+      "path": "smoke.png",
+      "error": "HTTP Error 404: Not Found"
+    },
+    {
+      "path": "snow_park.track",
+      "error": "HTTP Error 404: Not Found"
+    },
+    {
+      "path": "starry_tropics.track",
+      "error": "HTTP Error 404: Not Found"
+    },
+    {
+      "path": "state_invalid.svg",
+      "error": "HTTP Error 404: Not Found"
+    },
+    {
+      "path": "state_pending.svg",
+      "error": "HTTP Error 404: Not Found"
+    },
+    {
+      "path": "state_verified.svg",
+      "error": "HTTP Error 404: Not Found"
+    },
+    {
+      "path": "summer.svg",
+      "error": "HTTP Error 404: Not Found"
+    },
+    {
+      "path": "summer1.track",
+      "error": "HTTP Error 404: Not Found"
+    },
+    {
+      "path": "summer2.track",
+      "error": "HTTP Error 404: Not Found"
+    },
+    {
+      "path": "summer3.track",
+      "error": "HTTP Error 404: Not Found"
+    },
+    {
+      "path": "summer4.track",
+      "error": "HTTP Error 404: Not Found"
+    },
+    {
+      "path": "summer5.track",
+      "error": "HTTP Error 404: Not Found"
+    },
+    {
+      "path": "summer6.track",
+      "error": "HTTP Error 404: Not Found"
+    },
+    {
+      "path": "summer7.track",
+      "error": "HTTP Error 404: Not Found"
+    },
+    {
+      "path": "test.svg",
+      "error": "HTTP Error 404: Not Found"
+    },
+    {
+      "path": "timer.svg",
+      "error": "HTTP Error 404: Not Found"
+    },
+    {
+      "path": "trophy.svg",
+      "error": "HTTP Error 404: Not Found"
+    },
+    {
+      "path": "undo.svg",
+      "error": "HTTP Error 404: Not Found"
+    },
+    {
+      "path": "verified.svg",
+      "error": "HTTP Error 404: Not Found"
+    },
+    {
+      "path": "windowed.svg",
+      "error": "HTTP Error 404: Not Found"
+    },
+    {
+      "path": "winter.svg",
+      "error": "HTTP Error 404: Not Found"
+    },
+    {
+      "path": "winter1.track",
+      "error": "HTTP Error 404: Not Found"
+    },
+    {
+      "path": "winter2.track",
+      "error": "HTTP Error 404: Not Found"
+    },
+    {
+      "path": "winter3.track",
+      "error": "HTTP Error 404: Not Found"
+    },
+    {
+      "path": "winter4.track",
+      "error": "HTTP Error 404: Not Found"
+    },
+    {
+      "path": "winter_colored.svg",
+      "error": "HTTP Error 404: Not Found"
+    },
+    {
+      "path": "winter_hollow.track",
+      "error": "HTTP Error 404: Not Found"
+    },
+    {
+      "path": "winterfell.track",
+      "error": "HTTP Error 404: Not Found"
+    },
+    {
+      "path": "zealot.track",
+      "error": "HTTP Error 404: Not Found"
+    }
+  ]
+}
