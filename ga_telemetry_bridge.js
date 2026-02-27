@@ -8,10 +8,13 @@
   var CHANNEL_NAME = "polytrack_ga_telemetry_v1";
   var STORAGE_KEY = "polytrack_ga_telemetry_latest_v1";
   var ERROR_KEY = "polytrack_ga_telemetry_error_v1";
+  var LISTENER_KEY = "polytrack_ga_telemetry_listener_v1";
   var STATUS_INTERVAL_MS = 700;
   var STATUS_HEARTBEAT_MS = 1800;
   var INACTIVE_TIMEOUT_MS = 2000;
-  var TELEMETRY_EMIT_INTERVAL_MS = 120;
+  var LISTENER_TTL_MS = 5000;
+  var TELEMETRY_EMIT_INTERVAL_MS = 250;
+  var STORAGE_TELEMETRY_MIN_INTERVAL_MS = 1200;
 
   var channel = null;
   try {
@@ -26,6 +29,9 @@
   var lastActiveTick = 0;
   var lastStatusTick = 0;
   var lastTelemetryEmitTick = 0;
+  var lastStorageTelemetryTick = 0;
+  var lastListenerPingTick = 0;
+  var hasActiveListener = false;
 
   var lastFrameByCarId = Object.create(null);
   var lastPositionByCarId = Object.create(null);
@@ -247,9 +253,20 @@
     return false;
   }
 
-  function publish(message) {
+  function publish(message, options) {
+    var opts = options || {};
     if (channel) {
       channel.postMessage(message);
+    }
+    if (opts.persistStorage === false) {
+      return;
+    }
+    if (message && message.type === "telemetry") {
+      var now = Date.now();
+      if (now - lastStorageTelemetryTick < STORAGE_TELEMETRY_MIN_INTERVAL_MS) {
+        return;
+      }
+      lastStorageTelemetryTick = now;
     }
     try {
       storageSeq += 1;
@@ -281,13 +298,16 @@
   }
 
   function pushStatus(active, reason) {
-    publish({
-      type: "status",
-      active: !!active,
-      reason: reason,
-      sessionId: sessionId,
-      sentAt: Date.now(),
-    });
+    publish(
+      {
+        type: "status",
+        active: !!active,
+        reason: reason,
+        sessionId: sessionId,
+        sentAt: Date.now(),
+      },
+      { persistStorage: true }
+    );
     lastStatusTick = Date.now();
   }
 
@@ -295,7 +315,24 @@
     return now - lastTelemetryEmitTick >= TELEMETRY_EMIT_INTERVAL_MS;
   }
 
+  function refreshListenerPresence(now) {
+    var timestamp = 0;
+    try {
+      var raw = localStorage.getItem(LISTENER_KEY);
+      if (raw) {
+        timestamp = Number(raw) || 0;
+      }
+    } catch (err) {
+      timestamp = 0;
+    }
+    var latest = Math.max(timestamp, lastListenerPingTick);
+    hasActiveListener = latest > 0 && now - latest <= LISTENER_TTL_MS;
+  }
+
   function processWorkerMessage(data) {
+    if (!hasActiveListener) {
+      return;
+    }
     if (!data || typeof data !== "object" || !Array.isArray(data.carStates)) {
       return;
     }
@@ -305,23 +342,37 @@
       return;
     }
 
-    var states = [];
-    for (var i = 0; i < rawStates.length; i += 1) {
-      var parsed = sanitizeState(rawStates[i]);
-      if (parsed) {
-        states.push(parsed);
-      }
-    }
-    if (states.length === 0) {
-      return;
-    }
-
+    var selectedState = null;
     var activeNow = false;
-    for (var j = 0; j < states.length; j += 1) {
-      if (isMapState(states[j])) {
-        activeNow = true;
-        break;
+    var selectedFrame = -1;
+    for (var i = 0; i < rawStates.length; i += 1) {
+      var current = rawStates[i];
+      if (!current || typeof current !== "object") {
+        continue;
       }
+      var isActive = isMapState(current);
+      if (isActive) {
+        activeNow = true;
+      }
+      var frame = typeof current.frames === "number" ? current.frames : -1;
+      if (!selectedState) {
+        selectedState = current;
+        selectedFrame = frame;
+        continue;
+      }
+      // Prefer active states and newer frame indices.
+      if (isActive && !isMapState(selectedState)) {
+        selectedState = current;
+        selectedFrame = frame;
+        continue;
+      }
+      if (frame > selectedFrame) {
+        selectedState = current;
+        selectedFrame = frame;
+      }
+    }
+    if (!selectedState) {
+      return;
     }
 
     if (activeNow) {
@@ -334,13 +385,20 @@
       }
 
       if (shouldEmitTelemetry(now)) {
-        publish({
-          type: "telemetry",
-          active: true,
-          sessionId: sessionId,
-          sentAt: now,
-          cars: states,
-        });
+        var sanitized = sanitizeState(selectedState);
+        if (!sanitized) {
+          return;
+        }
+        publish(
+          {
+            type: "telemetry",
+            active: true,
+            sessionId: sessionId,
+            sentAt: now,
+            cars: [sanitized],
+          },
+          { persistStorage: !channel }
+        );
         lastTelemetryEmitTick = now;
       }
     }
@@ -437,8 +495,21 @@
     reportError("patch-worker-constructor", err);
   }
 
+  if (channel) {
+    channel.onmessage = function (event) {
+      var data = event && event.data;
+      if (!data || typeof data !== "object") {
+        return;
+      }
+      if (data.type === "listener-ping") {
+        lastListenerPingTick = Date.now();
+      }
+    };
+  }
+
   setInterval(function () {
     var now = Date.now();
+    refreshListenerPresence(now);
     if (sessionActive && now - lastActiveTick > INACTIVE_TIMEOUT_MS) {
       sessionActive = false;
       pushStatus(false, "menu-or-paused");

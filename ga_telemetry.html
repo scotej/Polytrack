@@ -341,7 +341,9 @@
 
     var CHANNEL_NAME = "polytrack_ga_telemetry_v1";
     var STORAGE_KEY = "polytrack_ga_telemetry_latest_v1";
+    var LISTENER_KEY = "polytrack_ga_telemetry_listener_v1";
     var STORAGE_POLL_MS = 250;
+    var LISTENER_PING_MS = 1000;
 
     var channel = null;
     try {
@@ -353,6 +355,21 @@
     var currentSession = 0;
     var active = false;
     var lastSeenStorageSeq = 0;
+
+    function sendListenerPing() {
+      var now = Date.now();
+      try {
+        localStorage.setItem(LISTENER_KEY, String(now));
+      } catch (err) {
+        // Ignore storage failures.
+      }
+      if (channel) {
+        channel.postMessage({
+          type: "listener-ping",
+          sentAt: now,
+        });
+      }
+    }
 
     function toText(value) {
       if (value === null || value === undefined || Number.isNaN(value)) {
@@ -549,6 +566,8 @@
     });
 
     setInterval(readStorageSnapshot, STORAGE_POLL_MS);
+    setInterval(sendListenerPing, LISTENER_PING_MS);
+    sendListenerPing();
     readStorageSnapshot();
   })();
 </script>
