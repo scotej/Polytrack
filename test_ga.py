@@ -6,11 +6,9 @@ import math
 import queue
 import threading
 import unittest
-from dataclasses import dataclass
 
 # The main module requires tkinter at module level for GUI code, but
 # the GA trainer classes are plain Python. We selectively import them.
-import importlib
 import types
 import sys
 
