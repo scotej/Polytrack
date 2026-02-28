@@ -339,9 +339,30 @@
   (function () {
     "use strict";
 
-    var CHANNEL_NAME = "polytrack_ga_telemetry_v1";
-    var STORAGE_KEY = "polytrack_ga_telemetry_latest_v1";
-    var LISTENER_KEY = "polytrack_ga_telemetry_listener_v1";
+    function readQueryParam(name) {
+      try {
+        var params = new URLSearchParams(window.location.search);
+        return params.get(name);
+      } catch (err) {
+        return null;
+      }
+    }
+
+    function readRunId() {
+      var raw = readQueryParam("gaRunId");
+      if (!raw) {
+        return "run1";
+      }
+      var normalized = String(raw).replace(/[^A-Za-z0-9_-]/g, "").slice(0, 40);
+      return normalized || "run1";
+    }
+
+    var RUN_ID = readRunId();
+    var TRACK_PROFILE = (readQueryParam("gaTrack") || "summer1").toLowerCase();
+
+    var CHANNEL_NAME = "polytrack_ga_telemetry_v1_" + RUN_ID;
+    var STORAGE_KEY = "polytrack_ga_telemetry_latest_v1_" + RUN_ID;
+    var LISTENER_KEY = "polytrack_ga_telemetry_listener_v1_" + RUN_ID;
     var STORAGE_POLL_MS = 250;
     var LISTENER_PING_MS = 1000;
 
@@ -452,10 +473,10 @@
       var sessionText = document.getElementById("sessionText");
       var inactiveNote = document.getElementById("inactiveNote");
       if (isActive) {
-        sessionText.textContent = "Session " + currentSession + " active";
+        sessionText.textContent = "Session " + currentSession + " active (" + RUN_ID + ")";
         inactiveNote.style.display = "none";
       } else {
-        sessionText.textContent = "Waiting for active map";
+        sessionText.textContent = "Waiting for active map (" + TRACK_PROFILE + " / " + RUN_ID + ")";
         if (reason) {
           inactiveNote.textContent = "Telemetry idle: " + reason + ". Start a map to stream GA datapoints.";
         }
@@ -567,6 +588,7 @@
 
     setInterval(readStorageSnapshot, STORAGE_POLL_MS);
     setInterval(sendListenerPing, LISTENER_PING_MS);
+    document.getElementById("sessionText").textContent = "Waiting for active map (" + TRACK_PROFILE + " / " + RUN_ID + ")";
     sendListenerPing();
     readStorageSnapshot();
   })();

@@ -1,0 +1,1767 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>PolyTrack GA Trainer</title>
+  <style>
+    :root {
+      --bg: #0d1218;
+      --bg-alt: #121a24;
+      --panel: #1a2432;
+      --panel-alt: #243247;
+      --line: #32445f;
+      --text: #e8eff9;
+      --muted: #9fb2cc;
+      --good: #78dd98;
+      --warn: #f4be6a;
+      --danger: #ee7b7b;
+      --accent: #6dc8ff;
+      --accent-2: #9dffd5;
+      --font: "Trebuchet MS", "Segoe UI", Tahoma, sans-serif;
+    }
+
+    * {
+      box-sizing: border-box;
+    }
+
+    html,
+    body {
+      margin: 0;
+      min-height: 100%;
+      color: var(--text);
+      font-family: var(--font);
+      background:
+        radial-gradient(840px 380px at 8% -8%, #2554755e 0%, #00000000 58%),
+        radial-gradient(840px 400px at 100% -2%, #2f4a6355 0%, #00000000 60%),
+        linear-gradient(165deg, #0c1118 0%, #0a0e14 100%);
+    }
+
+    body {
+      padding: 14px;
+    }
+
+    .layout {
+      max-width: 1080px;
+      margin: 0 auto;
+      display: grid;
+      grid-template-columns: repeat(12, minmax(0, 1fr));
+      gap: 12px;
+      opacity: 0;
+      transform: translateY(6px);
+      animation: enter 320ms ease-out forwards;
+    }
+
+    @keyframes enter {
+      to {
+        opacity: 1;
+        transform: translateY(0);
+      }
+    }
+
+    .panel {
+      background: linear-gradient(165deg, var(--panel) 0%, var(--panel-alt) 100%);
+      border: 1px solid var(--line);
+      border-radius: 12px;
+      padding: 12px 14px;
+      box-shadow: 0 8px 22px #00000040;
+    }
+
+    .hero {
+      grid-column: 1 / -1;
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      justify-content: space-between;
+      gap: 10px;
+    }
+
+    .title {
+      margin: 0;
+      font-size: 15px;
+      text-transform: uppercase;
+      letter-spacing: 0.06em;
+      color: var(--muted);
+    }
+
+    .subtitle {
+      margin: 6px 0 0;
+      font-size: 22px;
+      font-weight: 700;
+      color: var(--accent-2);
+    }
+
+    .pill {
+      padding: 8px 11px;
+      border-radius: 999px;
+      border: 1px solid;
+      font-size: 12px;
+      font-weight: 700;
+      text-transform: uppercase;
+      letter-spacing: 0.05em;
+    }
+
+    .pill-idle {
+      color: var(--warn);
+      border-color: #9d743a;
+      background: #352913;
+    }
+
+    .pill-live {
+      color: var(--good);
+      border-color: #3f9560;
+      background: #162b20;
+    }
+
+    .grid-4 {
+      grid-column: span 4;
+    }
+
+    .grid-6 {
+      grid-column: span 6;
+    }
+
+    .grid-8 {
+      grid-column: span 8;
+    }
+
+    .grid-12 {
+      grid-column: 1 / -1;
+    }
+
+    .section-title {
+      margin: 0 0 10px;
+      font-size: 12px;
+      color: var(--muted);
+      letter-spacing: 0.06em;
+      text-transform: uppercase;
+    }
+
+    .form-grid {
+      display: grid;
+      grid-template-columns: repeat(2, minmax(0, 1fr));
+      gap: 10px;
+    }
+
+    label {
+      font-size: 12px;
+      color: var(--muted);
+      display: grid;
+      gap: 6px;
+    }
+
+    input {
+      width: 100%;
+      border-radius: 8px;
+      border: 1px solid #435778;
+      padding: 8px 9px;
+      background: #121c2a;
+      color: var(--text);
+      font-size: 13px;
+    }
+
+    .btn-row {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 8px;
+      margin-top: 12px;
+    }
+
+    button {
+      border: 1px solid #4a6286;
+      border-radius: 8px;
+      padding: 9px 12px;
+      background: #18324d;
+      color: #d9ebff;
+      font-weight: 700;
+      font-size: 12px;
+      cursor: pointer;
+      letter-spacing: 0.02em;
+      text-transform: uppercase;
+    }
+
+    button:disabled {
+      opacity: 0.5;
+      cursor: not-allowed;
+    }
+
+    .secondary {
+      background: #2a2138;
+      border-color: #5f4f84;
+      color: #d7cfff;
+    }
+
+    .danger {
+      background: #432127;
+      border-color: #88515c;
+      color: #ffd5db;
+    }
+
+    .kv {
+      display: grid;
+      grid-template-columns: 1fr auto;
+      gap: 8px;
+      border-top: 1px solid #31425b;
+      padding: 7px 0;
+      font-size: 13px;
+    }
+
+    .kv:first-of-type {
+      border-top: none;
+      padding-top: 0;
+    }
+
+    .k {
+      color: var(--muted);
+    }
+
+    .v {
+      color: var(--text);
+      font-weight: 700;
+      font-variant-numeric: tabular-nums;
+    }
+
+    .mono {
+      font-family: "SFMono-Regular", Menlo, Consolas, monospace;
+    }
+
+    pre {
+      margin: 0;
+      border: 1px solid #3b4d6b;
+      border-radius: 10px;
+      background: #111a28;
+      padding: 10px;
+      min-height: 190px;
+      max-height: 320px;
+      overflow: auto;
+      font-size: 12px;
+      line-height: 1.45;
+      color: #dce8f8;
+    }
+
+    .note {
+      margin-top: 10px;
+      padding: 9px 10px;
+      border-radius: 9px;
+      border: 1px dashed #81653c;
+      background: #352715;
+      color: #ffd7a2;
+      font-size: 12px;
+    }
+
+    @media (max-width: 980px) {
+      .grid-4,
+      .grid-6,
+      .grid-8 {
+        grid-column: 1 / -1;
+      }
+    }
+
+    @media (max-width: 540px) {
+      .form-grid {
+        grid-template-columns: 1fr;
+      }
+    }
+  </style>
+</head>
+<body>
+<main class="layout">
+  <section class="panel hero">
+    <div>
+      <h1 class="title">PolyTrack Genetic Algorithm</h1>
+      <p class="subtitle" id="runText">Ready to train</p>
+    </div>
+    <div id="statusPill" class="pill pill-idle">Waiting</div>
+  </section>
+
+  <section class="panel grid-4">
+    <h2 class="section-title">Trainer Config</h2>
+    <div class="form-grid">
+      <label>
+        Population
+        <input id="populationInput" type="number" min="4" max="256" value="28">
+      </label>
+      <label>
+        Generations
+        <input id="generationsInput" type="number" min="1" max="5000" value="20">
+      </label>
+      <label>
+        Eval Seconds
+        <input id="evalSecondsInput" type="number" min="2" max="120" step="1" value="10">
+      </label>
+      <label>
+        Time Scale
+        <input id="timeScaleInput" type="number" min="1" max="20" step="0.5" value="3">
+      </label>
+      <label>
+        Mutation Rate
+        <input id="mutationRateInput" type="number" min="0.001" max="1" step="0.001" value="0.08">
+      </label>
+      <label>
+        Mutation Sigma
+        <input id="mutationSigmaInput" type="number" min="0.001" max="2" step="0.001" value="0.22">
+      </label>
+      <label>
+        Elites
+        <input id="eliteInput" type="number" min="1" max="24" step="1" value="2">
+      </label>
+    </div>
+    <div class="btn-row">
+      <button id="startBtn">Start Training</button>
+      <button id="stopBtn" class="danger" disabled>Stop</button>
+      <button id="resetBtn" class="secondary">Pulse Reset</button>
+      <button id="requestBtn" class="secondary">Request Bridge Info</button>
+    </div>
+    <div class="note">Training is tuned for <strong>Summer 1</strong>. Keep that map open and avoid manual key inputs during training.</div>
+  </section>
+
+  <section class="panel grid-4">
+    <h2 class="section-title">Run Stats</h2>
+    <div class="kv"><div class="k">Generation</div><div class="v" id="sGeneration">-</div></div>
+    <div class="kv"><div class="k">Candidate</div><div class="v" id="sCandidate">-</div></div>
+    <div class="kv"><div class="k">Best Fitness</div><div class="v" id="sBestFitness">-</div></div>
+    <div class="kv"><div class="k">Best Checkpoint</div><div class="v" id="sBestCheckpoint">-</div></div>
+    <div class="kv"><div class="k">Best Finish Frame</div><div class="v" id="sBestFinish">-</div></div>
+    <div class="kv"><div class="k">Evals / Min</div><div class="v" id="sEvalsPerMin">-</div></div>
+    <div class="kv"><div class="k">Bridge Profile</div><div class="v" id="sProfile">-</div></div>
+    <div class="kv"><div class="k">Session</div><div class="v" id="sSession">-</div></div>
+  </section>
+
+  <section class="panel grid-4">
+    <h2 class="section-title">Current Episode</h2>
+    <div class="kv"><div class="k">Frame</div><div class="v" id="eFrame">-</div></div>
+    <div class="kv"><div class="k">Checkpoint</div><div class="v" id="eCheckpoint">-</div></div>
+    <div class="kv"><div class="k">Speed</div><div class="v" id="eSpeed">-</div></div>
+    <div class="kv"><div class="k">Avg Speed</div><div class="v" id="eAvgSpeed">-</div></div>
+    <div class="kv"><div class="k">Collision Cost</div><div class="v" id="eCollision">-</div></div>
+    <div class="kv"><div class="k">Airborne Frames</div><div class="v" id="eAirborne">-</div></div>
+    <div class="kv"><div class="k">Off-Track Frames</div><div class="v" id="eOffTrack">-</div></div>
+    <div class="kv"><div class="k">Fall Events</div><div class="v" id="eFallEvents">-</div></div>
+    <div class="kv"><div class="k">Min Y</div><div class="v" id="eMinY">-</div></div>
+  </section>
+
+  <section class="panel grid-8">
+    <h2 class="section-title">Best Genome</h2>
+    <pre id="bestGenome" class="mono">(no genome yet)</pre>
+  </section>
+
+  <section class="panel grid-4">
+    <h2 class="section-title">Log</h2>
+    <pre id="log" class="mono"></pre>
+  </section>
+</main>
+
+<script>
+(function () {
+  "use strict";
+
+  function readQueryParam(name) {
+    try {
+      var params = new URLSearchParams(window.location.search);
+      return params.get(name);
+    } catch (err) {
+      return null;
+    }
+  }
+
+  function readRunId() {
+    var raw = readQueryParam("gaRunId");
+    if (!raw) {
+      return "run1";
+    }
+    var normalized = String(raw).replace(/[^A-Za-z0-9_-]/g, "").slice(0, 40);
+    return normalized || "run1";
+  }
+
+  var RUN_ID = readRunId();
+  var TRACK_PROFILE = (readQueryParam("gaTrack") || "summer1").toLowerCase();
+  var EMBEDDED_MODE = readQueryParam("embedded") === "1";
+  var HUB_CHANNEL_NAME = "polytrack_ga_hub_v1";
+
+  var TELEMETRY_CHANNEL_NAME = "polytrack_ga_telemetry_v1_" + RUN_ID;
+  var CONTROL_CHANNEL_NAME = "polytrack_ga_control_v1_" + RUN_ID;
+  var STORAGE_KEY = "polytrack_ga_telemetry_latest_v1_" + RUN_ID;
+  var LISTENER_KEY = "polytrack_ga_telemetry_listener_v1_" + RUN_ID;
+  var STORAGE_POLL_MS = 220;
+  var LISTENER_PING_MS = 1000;
+
+  var PROFILE_DEFAULT = {
+    type: "set-telemetry-profile",
+    detailLevel: "full",
+    emitIntervalMs: 250,
+    controlMinIntervalMs: 30,
+    source: "ga-trainer",
+  };
+
+  var FEATURE_COUNT = 12;
+  var OUTPUT_COUNT = 5;
+  var GENOME_SIZE = OUTPUT_COUNT * (FEATURE_COUNT + 1);
+
+  var FALL_Y_THRESHOLD = TRACK_PROFILE === "summer1" ? -5.2 : -4.0;
+  var HARD_FAIL_Y_THRESHOLD = TRACK_PROFILE === "summer1" ? -12.0 : -9.0;
+  var FALL_EVENT_PENALTY = 52000;
+  var FALL_FRAME_PENALTY = 4600;
+  var FALL_DEPTH_PENALTY = 14000;
+  var RESET_FRAME_PENALTY = 900;
+  var STALL_FRAME_PENALTY = 24;
+  var OFF_TRACK_ABORT_FRAMES = 60;
+  var HARD_FAIL_PENALTY = 700000;
+
+  var telemetryChannel = null;
+  var controlChannel = null;
+  var hubChannel = null;
+  try {
+    telemetryChannel = new BroadcastChannel(TELEMETRY_CHANNEL_NAME);
+  } catch (err) {
+    telemetryChannel = null;
+  }
+  try {
+    controlChannel = new BroadcastChannel(CONTROL_CHANNEL_NAME);
+  } catch (err) {
+    controlChannel = null;
+  }
+  try {
+    hubChannel = new BroadcastChannel(HUB_CHANNEL_NAME);
+  } catch (err) {
+    hubChannel = null;
+  }
+
+  var lastSeenStorageSeq = 0;
+  var latestTelemetry = null;
+  var latestBridgeConfig = null;
+  var activeSessionId = 0;
+  var mapActive = false;
+
+  var trainingRunning = false;
+  var evalCount = 0;
+  var evalWindowStart = Date.now();
+  var evalCountWindowBase = 0;
+  var globalBest = null;
+  var latestEpisodeStats = null;
+  var trainingStateSnapshot = null;
+  var loadedResumeState = null;
+
+  var ui = {
+    runText: document.getElementById("runText"),
+    statusPill: document.getElementById("statusPill"),
+    generation: document.getElementById("sGeneration"),
+    candidate: document.getElementById("sCandidate"),
+    bestFitness: document.getElementById("sBestFitness"),
+    bestCheckpoint: document.getElementById("sBestCheckpoint"),
+    bestFinish: document.getElementById("sBestFinish"),
+    evalsPerMin: document.getElementById("sEvalsPerMin"),
+    profile: document.getElementById("sProfile"),
+    session: document.getElementById("sSession"),
+    frame: document.getElementById("eFrame"),
+    checkpoint: document.getElementById("eCheckpoint"),
+    speed: document.getElementById("eSpeed"),
+    avgSpeed: document.getElementById("eAvgSpeed"),
+    collision: document.getElementById("eCollision"),
+    airborne: document.getElementById("eAirborne"),
+    offTrack: document.getElementById("eOffTrack"),
+    fallEvents: document.getElementById("eFallEvents"),
+    minY: document.getElementById("eMinY"),
+    bestGenome: document.getElementById("bestGenome"),
+    log: document.getElementById("log"),
+    startBtn: document.getElementById("startBtn"),
+    stopBtn: document.getElementById("stopBtn"),
+    resetBtn: document.getElementById("resetBtn"),
+    requestBtn: document.getElementById("requestBtn"),
+    populationInput: document.getElementById("populationInput"),
+    generationsInput: document.getElementById("generationsInput"),
+    evalSecondsInput: document.getElementById("evalSecondsInput"),
+    timeScaleInput: document.getElementById("timeScaleInput"),
+    mutationRateInput: document.getElementById("mutationRateInput"),
+    mutationSigmaInput: document.getElementById("mutationSigmaInput"),
+    eliteInput: document.getElementById("eliteInput"),
+  };
+
+  if (EMBEDDED_MODE) {
+    document.body.style.display = "none";
+    document.body.style.margin = "0";
+  }
+
+  function parseTrainerConfigFromInputs() {
+    return {
+      population: parseIntInput(ui.populationInput, 4, 256, 28),
+      generations: parseIntInput(ui.generationsInput, 1, 5000, 20),
+      evalSeconds: parseIntInput(ui.evalSecondsInput, 2, 120, 10),
+      timeScale: parseFloatInput(ui.timeScaleInput, 1, 20, 3),
+      mutationRate: parseFloatInput(ui.mutationRateInput, 0.001, 1, 0.08),
+      mutationSigma: parseFloatInput(ui.mutationSigmaInput, 0.001, 2, 0.22),
+      elites: parseIntInput(ui.eliteInput, 1, 24, 2),
+    };
+  }
+
+  function applyTrainerConfig(config) {
+    if (!config || typeof config !== "object") {
+      return;
+    }
+    if (Object.prototype.hasOwnProperty.call(config, "population")) {
+      ui.populationInput.value = String(parseIntInput({ value: config.population }, 4, 256, 28));
+    }
+    if (Object.prototype.hasOwnProperty.call(config, "generations")) {
+      ui.generationsInput.value = String(parseIntInput({ value: config.generations }, 1, 5000, 20));
+    }
+    if (Object.prototype.hasOwnProperty.call(config, "evalSeconds")) {
+      ui.evalSecondsInput.value = String(parseIntInput({ value: config.evalSeconds }, 2, 120, 10));
+    }
+    if (Object.prototype.hasOwnProperty.call(config, "timeScale")) {
+      ui.timeScaleInput.value = String(
+        parseFloatInput({ value: config.timeScale }, 1, 20, 3)
+      );
+    }
+    if (Object.prototype.hasOwnProperty.call(config, "mutationRate")) {
+      ui.mutationRateInput.value = String(
+        parseFloatInput({ value: config.mutationRate }, 0.001, 1, 0.08)
+      );
+    }
+    if (Object.prototype.hasOwnProperty.call(config, "mutationSigma")) {
+      ui.mutationSigmaInput.value = String(
+        parseFloatInput({ value: config.mutationSigma }, 0.001, 2, 0.22)
+      );
+    }
+    if (Object.prototype.hasOwnProperty.call(config, "elites")) {
+      ui.eliteInput.value = String(parseIntInput({ value: config.elites }, 1, 24, 2));
+    }
+  }
+
+  function parseUiNumber(text) {
+    var value = Number(text);
+    return Number.isFinite(value) ? value : null;
+  }
+
+  function trainingProfileForScale(timeScale) {
+    var scale = clamp(timeScale, 1, 20);
+    var emitInterval = Math.max(16, Math.round(45 / Math.max(1, scale * 0.85)));
+    var controlMin = Math.max(8, Math.round(20 / Math.max(1, scale * 0.7)));
+    return {
+      type: "set-telemetry-profile",
+      detailLevel: "compact",
+      emitIntervalMs: emitInterval,
+      controlMinIntervalMs: controlMin,
+      source: "ga-trainer",
+    };
+  }
+
+  function sanitizeTrainerConfig(config) {
+    var source = config && typeof config === "object" ? config : {};
+    return {
+      population: parseIntInput({ value: source.population }, 4, 256, 28),
+      generations: parseIntInput({ value: source.generations }, 1, 5000, 20),
+      evalSeconds: parseIntInput({ value: source.evalSeconds }, 2, 120, 10),
+      timeScale: parseFloatInput({ value: source.timeScale }, 1, 20, 3),
+      mutationRate: parseFloatInput({ value: source.mutationRate }, 0.001, 1, 0.08),
+      mutationSigma: parseFloatInput({ value: source.mutationSigma }, 0.001, 2, 0.22),
+      elites: parseIntInput({ value: source.elites }, 1, 24, 2),
+    };
+  }
+
+  function serializeGenome(genome) {
+    if (!genome || typeof genome.length !== "number") {
+      return null;
+    }
+    var out = [];
+    for (var i = 0; i < genome.length; i += 1) {
+      var value = Number(genome[i]);
+      if (!Number.isFinite(value)) {
+        return null;
+      }
+      out.push(Number(value.toFixed(6)));
+    }
+    return out;
+  }
+
+  function deserializeGenome(values) {
+    if (!Array.isArray(values) || values.length !== GENOME_SIZE) {
+      return null;
+    }
+    var genome = new Float32Array(GENOME_SIZE);
+    for (var i = 0; i < values.length; i += 1) {
+      var value = Number(values[i]);
+      if (!Number.isFinite(value)) {
+        return null;
+      }
+      genome[i] = value;
+    }
+    return genome;
+  }
+
+  function serializePopulation(population) {
+    if (!Array.isArray(population)) {
+      return [];
+    }
+    var result = [];
+    for (var i = 0; i < population.length; i += 1) {
+      var encoded = serializeGenome(population[i]);
+      if (encoded) {
+        result.push(encoded);
+      }
+    }
+    return result;
+  }
+
+  function deserializePopulation(populationValues) {
+    if (!Array.isArray(populationValues)) {
+      return [];
+    }
+    var output = [];
+    for (var i = 0; i < populationValues.length; i += 1) {
+      var decoded = deserializeGenome(populationValues[i]);
+      if (decoded) {
+        output.push(decoded);
+      }
+    }
+    return output;
+  }
+
+  function bestGenomePayload(best) {
+    if (!best || !best.genome) {
+      return null;
+    }
+    return {
+      fitness: Number(best.fitness.toFixed(4)),
+      maxCheckpoint: best.maxCheckpoint,
+      finishFrame: best.finishFrame,
+      avgSpeed: Number(best.avgSpeed.toFixed(4)),
+      maxSpeed: Number(best.maxSpeed.toFixed(4)),
+      collisionCost: Number(best.collisionCost.toFixed(4)),
+      airborneFrames: best.airborneFrames,
+      offTrackFrames: best.offTrackFrames,
+      fallEvents: best.fallEvents,
+      minY: Number(best.minY.toFixed(4)),
+      genome: serializeGenome(best.genome),
+    };
+  }
+
+  function deserializeBestSnapshot(rawBest) {
+    if (!rawBest || typeof rawBest !== "object") {
+      return null;
+    }
+    var genome = deserializeGenome(rawBest.genome);
+    if (!genome) {
+      return null;
+    }
+    var finishFrame = rawBest.finishFrame;
+    if (finishFrame !== null && !Number.isFinite(Number(finishFrame))) {
+      finishFrame = null;
+    }
+    return {
+      genome: genome,
+      fitness: safeNumber(rawBest.fitness, 0),
+      maxCheckpoint: parseIntInput({ value: rawBest.maxCheckpoint }, 0, 100000, 0),
+      finishFrame: finishFrame === null ? null : parseIntInput({ value: finishFrame }, 0, 100000000, 0),
+      avgSpeed: safeNumber(rawBest.avgSpeed, 0),
+      maxSpeed: safeNumber(rawBest.maxSpeed, 0),
+      collisionCost: safeNumber(rawBest.collisionCost, 0),
+      airborneFrames: parseIntInput({ value: rawBest.airborneFrames }, 0, 100000000, 0),
+      offTrackFrames: parseIntInput({ value: rawBest.offTrackFrames }, 0, 100000000, 0),
+      fallEvents: parseIntInput({ value: rawBest.fallEvents }, 0, 100000000, 0),
+      minY: safeNumber(rawBest.minY, 0),
+    };
+  }
+
+  function normalizeSnapshot(rawSnapshot) {
+    if (!rawSnapshot || typeof rawSnapshot !== "object") {
+      return null;
+    }
+
+    var config = sanitizeTrainerConfig(rawSnapshot.config);
+    var population = deserializePopulation(rawSnapshot.population);
+    var best = deserializeBestSnapshot(rawSnapshot.globalBest);
+
+    return {
+      version: 1,
+      runId: RUN_ID,
+      trackProfile: TRACK_PROFILE,
+      savedAt: Date.now(),
+      config: config,
+      generationCompleted: parseIntInput(
+        { value: rawSnapshot.generationCompleted },
+        0,
+        1000000,
+        0
+      ),
+      evalCount: parseIntInput({ value: rawSnapshot.evalCount }, 0, 2000000000, 0),
+      population: population.map(function (genome) {
+        return serializeGenome(genome);
+      }),
+      globalBest: best ? bestGenomePayload(best) : null,
+    };
+  }
+
+  function buildTrainingStateSnapshot(config, population, generationCompleted) {
+    return {
+      version: 1,
+      runId: RUN_ID,
+      trackProfile: TRACK_PROFILE,
+      savedAt: Date.now(),
+      config: sanitizeTrainerConfig(config),
+      generationCompleted: parseIntInput({ value: generationCompleted }, 0, 1000000, 0),
+      evalCount: parseIntInput({ value: evalCount }, 0, 2000000000, 0),
+      population: serializePopulation(population),
+      globalBest: bestGenomePayload(globalBest),
+    };
+  }
+
+  function compactSnapshotMeta(snapshot) {
+    if (!snapshot || typeof snapshot !== "object") {
+      return null;
+    }
+    return {
+      version: snapshot.version,
+      generationCompleted: snapshot.generationCompleted,
+      evalCount: snapshot.evalCount,
+      populationSize: Array.isArray(snapshot.population) ? snapshot.population.length : 0,
+      savedAt: snapshot.savedAt,
+    };
+  }
+
+  function currentEpisodePayload() {
+    if (latestEpisodeStats && typeof latestEpisodeStats === "object") {
+      return {
+        frame: latestEpisodeStats.frame,
+        maxCheckpoint: latestEpisodeStats.maxCheckpoint,
+        speed: latestEpisodeStats.speed,
+        avgSpeed: latestEpisodeStats.avgSpeed,
+        collisionCost: latestEpisodeStats.collisionCost,
+        airborneFrames: latestEpisodeStats.airborneFrames,
+        offTrackFrames: latestEpisodeStats.offTrackFrames,
+        fallEvents: latestEpisodeStats.fallEvents,
+        minY: latestEpisodeStats.minY,
+      };
+    }
+    return {
+      frame: parseUiNumber(ui.frame.textContent),
+      maxCheckpoint: parseUiNumber(ui.checkpoint.textContent),
+      speed: parseUiNumber(ui.speed.textContent),
+      avgSpeed: parseUiNumber(ui.avgSpeed.textContent),
+      collisionCost: parseUiNumber(ui.collision.textContent),
+      airborneFrames: parseUiNumber(ui.airborne.textContent),
+      offTrackFrames: parseUiNumber(ui.offTrack.textContent),
+      fallEvents: parseUiNumber(ui.fallEvents.textContent),
+      minY: parseUiNumber(ui.minY.textContent),
+    };
+  }
+
+  function publishHubMessage(message) {
+    if (!hubChannel) {
+      return;
+    }
+    hubChannel.postMessage(message);
+  }
+
+  function publishTrainerStatus(reason, includeSnapshot) {
+    var payload = {
+      type: "trainer-status",
+      source: "ga-trainer",
+      runId: RUN_ID,
+      trackProfile: TRACK_PROFILE,
+      reason: reason || "heartbeat",
+      trainingRunning: trainingRunning,
+      mapActive: mapActive,
+      sessionId: activeSessionId,
+      runText: ui.runText.textContent,
+      generationText: ui.generation.textContent,
+      candidateText: ui.candidate.textContent,
+      bestFitness: parseUiNumber(ui.bestFitness.textContent),
+      bestCheckpoint: parseUiNumber(ui.bestCheckpoint.textContent),
+      bestFinish: parseUiNumber(ui.bestFinish.textContent),
+      evalsPerMin: parseUiNumber(ui.evalsPerMin.textContent),
+      config: parseTrainerConfigFromInputs(),
+      episodeStats: currentEpisodePayload(),
+      bestGenomePayload: bestGenomePayload(globalBest),
+      stateSnapshotMeta: compactSnapshotMeta(trainingStateSnapshot),
+      sentAt: Date.now(),
+    };
+
+    if (includeSnapshot && trainingStateSnapshot) {
+      payload.stateSnapshot = trainingStateSnapshot;
+    }
+
+    publishHubMessage(payload);
+  }
+
+  function log(line) {
+    var now = new Date();
+    var stamp = now.toLocaleTimeString();
+    ui.log.textContent += "[" + stamp + "] " + line + "\n";
+    ui.log.scrollTop = ui.log.scrollHeight;
+  }
+
+  function setStatus(active) {
+    var nextState = !!active;
+    var changed = nextState !== mapActive;
+    mapActive = nextState;
+    if (mapActive) {
+      ui.statusPill.textContent = "Map Live";
+      ui.statusPill.className = "pill pill-live";
+    } else {
+      ui.statusPill.textContent = "Waiting";
+      ui.statusPill.className = "pill pill-idle";
+    }
+    if (changed) {
+      publishTrainerStatus("map-status");
+    }
+  }
+
+  function sleep(ms) {
+    return new Promise(function (resolve) {
+      setTimeout(resolve, ms);
+    });
+  }
+
+  function clamp(value, minValue, maxValue) {
+    var n = Number(value);
+    if (!isFinite(n)) {
+      return minValue;
+    }
+    if (n < minValue) {
+      return minValue;
+    }
+    if (n > maxValue) {
+      return maxValue;
+    }
+    return n;
+  }
+
+  function parseIntInput(input, minValue, maxValue, fallback) {
+    var n = Number(input.value);
+    if (!Number.isFinite(n)) {
+      return fallback;
+    }
+    n = Math.round(n);
+    if (n < minValue || n > maxValue) {
+      return fallback;
+    }
+    return n;
+  }
+
+  function parseFloatInput(input, minValue, maxValue, fallback) {
+    var n = Number(input.value);
+    if (!Number.isFinite(n)) {
+      return fallback;
+    }
+    if (n < minValue || n > maxValue) {
+      return fallback;
+    }
+    return n;
+  }
+
+  function sendListenerPing() {
+    var now = Date.now();
+    try {
+      localStorage.setItem(LISTENER_KEY, String(now));
+    } catch (err) {
+      // Ignore storage issues.
+    }
+    if (telemetryChannel) {
+      telemetryChannel.postMessage({
+        type: "listener-ping",
+        sentAt: now,
+      });
+    }
+  }
+
+  function sendControl(message) {
+    if (controlChannel) {
+      controlChannel.postMessage(message);
+    }
+    if (telemetryChannel) {
+      telemetryChannel.postMessage(message);
+    }
+  }
+
+  function sendControlsState(controls, ttlMs) {
+    sendControl({
+      type: "set-controls",
+      controls: controls,
+      ttlMs: ttlMs || 160,
+      source: "ga-trainer",
+    });
+  }
+
+  function clearControls() {
+    sendControl({
+      type: "clear-controls",
+      source: "ga-trainer",
+    });
+  }
+
+  function requestBridgeInfo() {
+    sendControl({
+      type: "request-bridge-info",
+      source: "ga-trainer",
+    });
+  }
+
+  function pulseReset() {
+    sendControl({
+      type: "pulse-reset",
+      ttlMs: 120,
+      source: "ga-trainer",
+    });
+  }
+
+  function setBridgeProfile(profile) {
+    sendControl(profile);
+  }
+
+  function toText(value, digits) {
+    if (value === null || value === undefined || Number.isNaN(value)) {
+      return "-";
+    }
+    if (typeof value === "number" && isFinite(value) && typeof digits === "number") {
+      return value.toFixed(digits);
+    }
+    return String(value);
+  }
+
+  function updateEpisodeStats(stats) {
+    if (!stats) {
+      return;
+    }
+    latestEpisodeStats = {
+      frame: stats.frame,
+      maxCheckpoint: stats.maxCheckpoint,
+      speed: stats.speed,
+      avgSpeed: stats.avgSpeed,
+      collisionCost: stats.collisionCost,
+      airborneFrames: stats.airborneFrames,
+      offTrackFrames: stats.offTrackFrames,
+      fallEvents: stats.fallEvents,
+      minY: stats.minY,
+    };
+    ui.frame.textContent = toText(stats.frame);
+    ui.checkpoint.textContent = toText(stats.maxCheckpoint);
+    ui.speed.textContent = toText(stats.speed, 2);
+    ui.avgSpeed.textContent = toText(stats.avgSpeed, 2);
+    ui.collision.textContent = toText(stats.collisionCost, 2);
+    ui.airborne.textContent = toText(stats.airborneFrames);
+    ui.offTrack.textContent = toText(stats.offTrackFrames);
+    ui.fallEvents.textContent = toText(stats.fallEvents);
+    ui.minY.textContent = toText(stats.minY, 2);
+  }
+
+  function updateBridgeProfile() {
+    if (!latestBridgeConfig || !latestBridgeConfig.config) {
+      ui.profile.textContent = "-";
+      return;
+    }
+    var cfg = latestBridgeConfig.config;
+    ui.profile.textContent = cfg.detailLevel + " @ " + cfg.emitIntervalMs + "ms";
+  }
+
+  function updateEvalsPerMin() {
+    var elapsedMs = Math.max(1, Date.now() - evalWindowStart);
+    var evalDelta = Math.max(0, evalCount - evalCountWindowBase);
+    var perMin = (evalDelta / elapsedMs) * 60000;
+    ui.evalsPerMin.textContent = perMin.toFixed(2);
+  }
+
+  function updateBestUI(best) {
+    if (!best) {
+      return;
+    }
+    ui.bestFitness.textContent = best.fitness.toFixed(2);
+    ui.bestCheckpoint.textContent = String(best.maxCheckpoint);
+    ui.bestFinish.textContent = best.finishFrame === null ? "-" : String(best.finishFrame);
+
+    var payload = bestGenomePayload(best);
+    ui.bestGenome.textContent = JSON.stringify(payload, null, 2);
+  }
+
+  function isCommandForThisRun(data) {
+    if (!data || typeof data !== "object") {
+      return false;
+    }
+    if (typeof data.targetRunId === "string" && data.targetRunId !== RUN_ID) {
+      return false;
+    }
+    return true;
+  }
+
+  function handleTrainerCommand(data) {
+    if (!data || typeof data !== "object") {
+      return false;
+    }
+    if (!isCommandForThisRun(data)) {
+      return false;
+    }
+    if (data.source === "ga-trainer" && data.runId === RUN_ID) {
+      return false;
+    }
+
+    if (data.type === "trainer-config") {
+      applyTrainerConfig(data.config);
+      publishTrainerStatus("config-updated");
+      return true;
+    }
+
+    if (data.type === "trainer-start") {
+      if (data.config && typeof data.config === "object") {
+        applyTrainerConfig(data.config);
+      }
+      if (!trainingRunning) {
+        runTraining();
+      }
+      return true;
+    }
+
+    if (data.type === "trainer-stop") {
+      stopTraining();
+      return true;
+    }
+
+    if (data.type === "trainer-reset") {
+      pulseReset();
+      return true;
+    }
+
+    if (data.type === "trainer-request-status") {
+      publishTrainerStatus("status-requested", true);
+      return true;
+    }
+
+    if (data.type === "trainer-export-state") {
+      publishHubMessage({
+        type: "trainer-state-export",
+        source: "ga-trainer",
+        runId: RUN_ID,
+        requestId: typeof data.requestId === "string" ? data.requestId : null,
+        state: trainingStateSnapshot || buildTrainingStateSnapshot(parseTrainerConfigFromInputs(), [], 0),
+        sentAt: Date.now(),
+      });
+      return true;
+    }
+
+    if (data.type === "trainer-load-state") {
+      if (trainingRunning) {
+        log("Ignored trainer-load-state command because training is active.");
+        return true;
+      }
+      var normalized = normalizeSnapshot(data.state);
+      if (!normalized) {
+        log("Received invalid trainer-load-state payload.");
+        return true;
+      }
+      loadedResumeState = normalized;
+      trainingStateSnapshot = normalized;
+      if (normalized.config) {
+        applyTrainerConfig(normalized.config);
+      }
+      if (normalized.globalBest) {
+        globalBest = deserializeBestSnapshot(normalized.globalBest);
+        if (globalBest) {
+          updateBestUI(globalBest);
+        }
+      } else {
+        globalBest = null;
+      }
+      evalCount = parseIntInput({ value: normalized.evalCount }, 0, 2000000000, 0);
+      evalWindowStart = Date.now();
+      evalCountWindowBase = evalCount;
+      updateEvalsPerMin();
+      log(
+        "Loaded trainer state: generationCompleted=" +
+        normalized.generationCompleted +
+        ", populationSize=" + normalized.population.length
+      );
+      publishTrainerStatus("state-loaded", true);
+      return true;
+    }
+
+    return false;
+  }
+
+  function handleBridgeMessage(data) {
+    if (!data || typeof data !== "object") {
+      return;
+    }
+
+    if (handleTrainerCommand(data)) {
+      return;
+    }
+
+    if (typeof data.sessionId === "number") {
+      activeSessionId = data.sessionId;
+      ui.session.textContent = String(activeSessionId);
+    }
+
+    if (data.type === "status") {
+      setStatus(!!data.active);
+      return;
+    }
+
+    if (data.type === "bridge-config") {
+      latestBridgeConfig = data;
+      updateBridgeProfile();
+      return;
+    }
+
+    if (data.type === "telemetry") {
+      latestTelemetry = data;
+      setStatus(!!data.active);
+      return;
+    }
+  }
+
+  function readStorageSnapshot() {
+    var raw;
+    try {
+      raw = localStorage.getItem(STORAGE_KEY);
+    } catch (err) {
+      return;
+    }
+    if (!raw) {
+      return;
+    }
+
+    var parsed;
+    try {
+      parsed = JSON.parse(raw);
+    } catch (err) {
+      return;
+    }
+
+    if (!parsed || typeof parsed !== "object") {
+      return;
+    }
+    if (typeof parsed.seq !== "number" || parsed.seq <= lastSeenStorageSeq) {
+      return;
+    }
+    lastSeenStorageSeq = parsed.seq;
+    if (parsed.message && typeof parsed.message === "object") {
+      handleBridgeMessage(parsed.message);
+    }
+  }
+
+  function randomGenome() {
+    var genome = new Float32Array(GENOME_SIZE);
+    for (var i = 0; i < GENOME_SIZE; i += 1) {
+      genome[i] = (Math.random() * 2 - 1) * 0.9;
+    }
+    return genome;
+  }
+
+  function cloneGenome(genome) {
+    return new Float32Array(genome);
+  }
+
+  function gaussianRandom() {
+    var u = 0;
+    var v = 0;
+    while (u === 0) {
+      u = Math.random();
+    }
+    while (v === 0) {
+      v = Math.random();
+    }
+    return Math.sqrt(-2 * Math.log(u)) * Math.cos(2 * Math.PI * v);
+  }
+
+  function crossover(a, b) {
+    var child = new Float32Array(GENOME_SIZE);
+    for (var i = 0; i < GENOME_SIZE; i += 1) {
+      child[i] = Math.random() < 0.5 ? a[i] : b[i];
+    }
+    return child;
+  }
+
+  function mutate(genome, mutationRate, mutationSigma) {
+    for (var i = 0; i < GENOME_SIZE; i += 1) {
+      if (Math.random() < mutationRate) {
+        genome[i] += gaussianRandom() * mutationSigma;
+        if (genome[i] > 3) {
+          genome[i] = 3;
+        } else if (genome[i] < -3) {
+          genome[i] = -3;
+        }
+      }
+    }
+  }
+
+  function tournamentSelect(results, k) {
+    var best = null;
+    for (var i = 0; i < k; i += 1) {
+      var candidate = results[Math.floor(Math.random() * results.length)];
+      if (!best || candidate.fitness > best.fitness) {
+        best = candidate;
+      }
+    }
+    return best;
+  }
+
+  function safeNumber(value, fallback) {
+    return typeof value === "number" && isFinite(value) ? value : fallback;
+  }
+
+  function extractFeatures(car) {
+    var speedKmh = safeNumber(car.speedKmh, 0);
+    var planarSpeed = safeNumber(car.derived && car.derived.planarSpeedPerFrame, 0);
+    var checkpoint = safeNumber(car.nextCheckpointIndex, 0);
+    var yaw = safeNumber(car.yawRad, 0);
+    var contactCount = safeNumber(car.wheels && car.wheels.contactCount, 0);
+    var skidAvg = safeNumber(car.wheels && car.wheels.skidAverage, 0);
+    var suspLenAvg = safeNumber(car.wheels && car.wheels.suspensionLengthAverage, 0);
+    var suspVelAvg = safeNumber(car.wheels && car.wheels.suspensionVelocityAverage, 0);
+    var impulseSum = safeNumber(car.collisions && car.collisions.impulseSum, 0);
+    var airborne = car.derived && car.derived.airborne ? 1 : 0;
+    var hasStarted = car.hasStarted ? 1 : 0;
+
+    return [
+      clamp(speedKmh / 320, -2, 2),
+      clamp(planarSpeed / 3, -2, 2),
+      clamp(checkpoint / 60, -2, 2),
+      Math.sin(yaw),
+      Math.cos(yaw),
+      clamp(contactCount / 4, -2, 2),
+      clamp(skidAvg, -2, 2),
+      clamp(suspLenAvg, -2, 2),
+      clamp(suspVelAvg, -2, 2),
+      clamp(impulseSum / 40, -2, 2),
+      airborne,
+      hasStarted,
+    ];
+  }
+
+  function policyControls(genome, car) {
+    var features = extractFeatures(car);
+    var outputs = [0, 0, 0, 0, 0];
+    var stride = FEATURE_COUNT + 1;
+
+    for (var o = 0; o < OUTPUT_COUNT; o += 1) {
+      var base = o * stride;
+      var sum = genome[base + FEATURE_COUNT];
+      for (var f = 0; f < FEATURE_COUNT; f += 1) {
+        sum += genome[base + f] * features[f];
+      }
+      outputs[o] = sum;
+    }
+
+    var rightScore = outputs[1];
+    var leftScore = outputs[3];
+
+    var right = rightScore > 0.2 && rightScore > leftScore + 0.02;
+    var left = leftScore > 0.2 && leftScore > rightScore + 0.02;
+
+    return {
+      up: outputs[0] > 0,
+      right: right,
+      down: outputs[2] > 0.65,
+      left: left,
+      reset: outputs[4] > 1.6,
+    };
+  }
+
+  function waitForActiveTelemetry(timeoutMs) {
+    var end = Date.now() + timeoutMs;
+    return new Promise(function (resolve) {
+      function check() {
+        if (latestTelemetry && latestTelemetry.type === "telemetry" && latestTelemetry.active) {
+          resolve(true);
+          return;
+        }
+        if (Date.now() >= end) {
+          resolve(false);
+          return;
+        }
+        setTimeout(check, 80);
+      }
+      check();
+    });
+  }
+
+  async function settleAtStart(timeScale) {
+    var scale = clamp(timeScale, 1, 20);
+    var resetPauseMs = Math.max(30, Math.round(140 / scale));
+    var stabilizePauseMs = Math.max(45, Math.round(180 / scale));
+    pulseReset();
+    await sleep(resetPauseMs);
+    clearControls();
+    await sleep(stabilizePauseMs);
+  }
+
+  function candidateMetrics() {
+    return {
+      frame: null,
+      speed: 0,
+      speedSamples: 0,
+      speedSum: 0,
+      avgSpeed: 0,
+      maxSpeed: 0,
+      maxCheckpoint: 0,
+      finishFrame: null,
+      collisionCost: 0,
+      airborneFrames: 0,
+      offTrackFrames: 0,
+      fallEvents: 0,
+      minY: null,
+      hardFail: false,
+      resetFrames: 0,
+      stallFrames: 0,
+      wasOffTrack: false,
+      startedSeen: false,
+    };
+  }
+
+  function updateMetrics(metrics, car, controls) {
+    var frame = safeNumber(car.frames, -1);
+    if (frame >= 0) {
+      metrics.frame = frame;
+    }
+
+    var speed = safeNumber(car.speedKmh, 0);
+    metrics.speed = speed;
+    metrics.speedSum += speed;
+    metrics.speedSamples += 1;
+    metrics.avgSpeed = metrics.speedSamples > 0 ? metrics.speedSum / metrics.speedSamples : 0;
+    if (speed > metrics.maxSpeed) {
+      metrics.maxSpeed = speed;
+    }
+
+    var checkpoint = safeNumber(car.nextCheckpointIndex, 0);
+    if (checkpoint > metrics.maxCheckpoint) {
+      metrics.maxCheckpoint = checkpoint;
+      metrics.stallFrames = 0;
+    } else if (speed < 12) {
+      metrics.stallFrames += 1;
+    }
+
+    if (car.finishFrames !== null && car.finishFrames !== undefined) {
+      var finishFrame = safeNumber(car.finishFrames, null);
+      if (finishFrame !== null) {
+        metrics.finishFrame = finishFrame;
+      }
+    }
+
+    var impulse = safeNumber(car.collisions && car.collisions.impulseSum, 0);
+    if (impulse > 0) {
+      metrics.collisionCost += impulse;
+    }
+
+    if (car.derived && car.derived.airborne) {
+      metrics.airborneFrames += 1;
+    }
+
+    var positionY = safeNumber(car.position && car.position.y, 0);
+    if (metrics.minY === null || positionY < metrics.minY) {
+      metrics.minY = positionY;
+    }
+
+    var isOffTrack = positionY < FALL_Y_THRESHOLD;
+    if (isOffTrack) {
+      metrics.offTrackFrames += 1;
+      if (!metrics.wasOffTrack) {
+        metrics.fallEvents += 1;
+      }
+      metrics.wasOffTrack = true;
+    } else {
+      metrics.wasOffTrack = false;
+    }
+
+    if (positionY < HARD_FAIL_Y_THRESHOLD) {
+      metrics.hardFail = true;
+    }
+
+    if (controls && controls.reset) {
+      metrics.resetFrames += 1;
+    }
+
+    if (car.hasStarted) {
+      metrics.startedSeen = true;
+    }
+  }
+
+  function fitnessFromMetrics(metrics) {
+    var score = 0;
+
+    score += metrics.maxCheckpoint * 15000;
+    score += metrics.avgSpeed * 110;
+    score += metrics.maxSpeed * 24;
+
+    score -= metrics.collisionCost * 7.5;
+    score -= metrics.airborneFrames * 1.2;
+    score -= metrics.offTrackFrames * FALL_FRAME_PENALTY;
+    score -= metrics.fallEvents * FALL_EVENT_PENALTY;
+    score -= metrics.resetFrames * RESET_FRAME_PENALTY;
+    score -= metrics.stallFrames * STALL_FRAME_PENALTY;
+
+    if (metrics.startedSeen) {
+      score += 800;
+    }
+
+    if (metrics.finishFrame !== null) {
+      score += 350000;
+      score -= metrics.finishFrame * 70;
+    }
+
+    if (metrics.minY !== null && metrics.minY < FALL_Y_THRESHOLD) {
+      score -= (FALL_Y_THRESHOLD - metrics.minY) * FALL_DEPTH_PENALTY;
+    }
+    if (metrics.hardFail) {
+      score -= HARD_FAIL_PENALTY;
+    }
+
+    return score;
+  }
+
+  async function evaluateGenome(genome, evalMs, timeScale) {
+    var scale = clamp(timeScale, 1, 20);
+    var effectiveEvalMs = Math.max(450, Math.round(evalMs / scale));
+    var loopSleepMs = Math.max(3, Math.round(10 / scale));
+
+    await settleAtStart(scale);
+
+    var endTick = Date.now() + effectiveEvalMs;
+    var metrics = candidateMetrics();
+    var lastFrame = -1;
+
+    while (trainingRunning && Date.now() < endTick) {
+      var message = latestTelemetry;
+      if (message && message.type === "telemetry" && message.active && Array.isArray(message.cars) && message.cars.length > 0) {
+        var car = message.cars[0];
+        var frame = safeNumber(car.frames, -1);
+        if (frame !== lastFrame) {
+          lastFrame = frame;
+
+          var controls = policyControls(genome, car);
+          sendControlsState(controls, 180);
+
+          updateMetrics(metrics, car, controls);
+          updateEpisodeStats(metrics);
+
+          if (metrics.finishFrame !== null || metrics.hardFail || metrics.offTrackFrames > OFF_TRACK_ABORT_FRAMES) {
+            break;
+          }
+        }
+      }
+      await sleep(loopSleepMs);
+    }
+
+    clearControls();
+
+    var fitness = fitnessFromMetrics(metrics);
+    return {
+      genome: genome,
+      fitness: fitness,
+      frame: metrics.frame,
+      maxCheckpoint: metrics.maxCheckpoint,
+      finishFrame: metrics.finishFrame,
+      avgSpeed: metrics.avgSpeed,
+      maxSpeed: metrics.maxSpeed,
+      collisionCost: metrics.collisionCost,
+      airborneFrames: metrics.airborneFrames,
+      offTrackFrames: metrics.offTrackFrames,
+      fallEvents: metrics.fallEvents,
+      minY: metrics.minY,
+    };
+  }
+
+  function makePopulation(populationSize) {
+    var population = [];
+    for (var i = 0; i < populationSize; i += 1) {
+      population.push(randomGenome());
+    }
+    return population;
+  }
+
+  function setTrainingButtons(isRunning) {
+    ui.startBtn.disabled = isRunning;
+    ui.stopBtn.disabled = !isRunning;
+  }
+
+  async function runTraining() {
+    if (trainingRunning) {
+      return;
+    }
+
+    var parsedConfig = sanitizeTrainerConfig(parseTrainerConfigFromInputs());
+    applyTrainerConfig(parsedConfig);
+
+    var populationSize = parsedConfig.population;
+    var generations = parsedConfig.generations;
+    var evalSeconds = parsedConfig.evalSeconds;
+    var timeScale = parsedConfig.timeScale;
+    var mutationRate = parsedConfig.mutationRate;
+    var mutationSigma = parsedConfig.mutationSigma;
+    var eliteCount = parsedConfig.elites;
+    var generationStart = 1;
+    var completedGenerations = 0;
+    var population = [];
+    var resumeSnapshot = null;
+
+    if (eliteCount >= populationSize) {
+      eliteCount = Math.max(1, populationSize - 1);
+    }
+
+    if (loadedResumeState && typeof loadedResumeState === "object") {
+      resumeSnapshot = normalizeSnapshot(loadedResumeState);
+      loadedResumeState = null;
+    }
+
+    evalCount = 0;
+    evalWindowStart = Date.now();
+    globalBest = null;
+    latestEpisodeStats = null;
+
+    if (resumeSnapshot) {
+      var resumePopulation = deserializePopulation(resumeSnapshot.population);
+      if (resumePopulation.length > 0) {
+        population = resumePopulation;
+      }
+      generationStart = Math.max(1, resumeSnapshot.generationCompleted + 1);
+      completedGenerations = Math.max(0, generationStart - 1);
+      evalCount = parseIntInput({ value: resumeSnapshot.evalCount }, 0, 2000000000, 0);
+      if (resumeSnapshot.globalBest) {
+        globalBest = deserializeBestSnapshot(resumeSnapshot.globalBest);
+      }
+    }
+
+    if (population.length === 0) {
+      population = makePopulation(populationSize);
+      generationStart = 1;
+      completedGenerations = 0;
+    }
+
+    if (population.length > populationSize) {
+      population = population.slice(0, populationSize);
+    }
+    while (population.length < populationSize) {
+      if (globalBest && globalBest.genome) {
+        var seeded = cloneGenome(globalBest.genome);
+        mutate(seeded, mutationRate, mutationSigma);
+        population.push(seeded);
+      } else {
+        population.push(randomGenome());
+      }
+    }
+
+    evalWindowStart = Date.now();
+    evalCountWindowBase = evalCount;
+    trainingRunning = true;
+    trainingStateSnapshot = buildTrainingStateSnapshot(parsedConfig, population, completedGenerations);
+    setTrainingButtons(true);
+    updateEvalsPerMin();
+    publishTrainerStatus("training-started", true);
+
+    if (!globalBest) {
+      ui.bestFitness.textContent = "-";
+      ui.bestCheckpoint.textContent = "-";
+      ui.bestFinish.textContent = "-";
+      ui.bestGenome.textContent = "(no genome yet)";
+    } else {
+      updateBestUI(globalBest);
+    }
+
+    ui.runText.textContent = "Preparing training run";
+    ui.generation.textContent = (generationStart - 1) + " / " + generations;
+    ui.candidate.textContent = "-";
+
+    log(
+      "Starting training: population=" + populationSize +
+      ", generations=" + generations +
+      ", evalSeconds=" + evalSeconds +
+      ", timeScale=" + timeScale +
+      ", mutationRate=" + mutationRate +
+      ", mutationSigma=" + mutationSigma +
+      ", elites=" + eliteCount +
+      ", track=" + TRACK_PROFILE +
+      ", runId=" + RUN_ID
+    );
+
+    if (resumeSnapshot) {
+      log(
+        "Resuming from snapshot: generationCompleted=" + resumeSnapshot.generationCompleted +
+        ", evalCount=" + evalCount +
+        ", populationSize=" + population.length
+      );
+    }
+
+    if (generationStart > generations) {
+      log("Snapshot is already at or beyond the requested generation count. Nothing to run.");
+      trainingStateSnapshot = buildTrainingStateSnapshot(parsedConfig, population, completedGenerations);
+      trainingRunning = false;
+      setTrainingButtons(false);
+      publishTrainerStatus("training-finished", true);
+      return;
+    }
+
+    setBridgeProfile(trainingProfileForScale(timeScale));
+    requestBridgeInfo();
+
+    var hasTelemetry = await waitForActiveTelemetry(30000);
+    if (!hasTelemetry) {
+      log("Timed out waiting for active telemetry. Open a map and try again.");
+      trainingRunning = false;
+      setTrainingButtons(false);
+      setBridgeProfile(PROFILE_DEFAULT);
+      clearControls();
+      trainingStateSnapshot = buildTrainingStateSnapshot(parsedConfig, population, completedGenerations);
+      publishTrainerStatus("telemetry-timeout", true);
+      return;
+    }
+
+    ui.runText.textContent = "Training in progress";
+
+    try {
+      for (var generation = generationStart; generation <= generations && trainingRunning; generation += 1) {
+        ui.generation.textContent = generation + " / " + generations;
+
+        var results = [];
+        for (var i = 0; i < population.length && trainingRunning; i += 1) {
+          ui.candidate.textContent = (i + 1) + " / " + population.length;
+
+          var result = await evaluateGenome(population[i], evalSeconds * 1000, timeScale);
+          results.push(result);
+
+          evalCount += 1;
+          updateEvalsPerMin();
+
+          if (!globalBest || result.fitness > globalBest.fitness) {
+            globalBest = {
+              genome: cloneGenome(result.genome),
+              fitness: result.fitness,
+              maxCheckpoint: result.maxCheckpoint,
+              finishFrame: result.finishFrame,
+              avgSpeed: result.avgSpeed,
+              maxSpeed: result.maxSpeed,
+              collisionCost: result.collisionCost,
+              airborneFrames: result.airborneFrames,
+              offTrackFrames: result.offTrackFrames,
+              fallEvents: result.fallEvents,
+              minY: result.minY === null ? 0 : result.minY,
+            };
+            updateBestUI(globalBest);
+            log(
+              "New best fitness=" + result.fitness.toFixed(2) +
+              ", checkpoint=" + result.maxCheckpoint +
+              ", finish=" + (result.finishFrame === null ? "-" : result.finishFrame)
+            );
+          }
+        }
+
+        if (!trainingRunning) {
+          break;
+        }
+        if (results.length === 0) {
+          break;
+        }
+
+        results.sort(function (a, b) {
+          return b.fitness - a.fitness;
+        });
+
+        var bestOfGeneration = results[0] || null;
+        completedGenerations = generation;
+        log(
+          "Generation " + generation + " best=" + (bestOfGeneration ? bestOfGeneration.fitness.toFixed(2) : "-") +
+          ", checkpoint=" + (bestOfGeneration ? bestOfGeneration.maxCheckpoint : "-") +
+          ", finish=" + (bestOfGeneration && bestOfGeneration.finishFrame !== null ? bestOfGeneration.finishFrame : "-")
+        );
+
+        var nextPopulation = [];
+        for (var e = 0; e < eliteCount; e += 1) {
+          if (results[e]) {
+            nextPopulation.push(cloneGenome(results[e].genome));
+          }
+        }
+
+        while (nextPopulation.length < populationSize) {
+          var parentA = tournamentSelect(results, 3).genome;
+          var parentB = tournamentSelect(results, 3).genome;
+          var child = crossover(parentA, parentB);
+          mutate(child, mutationRate, mutationSigma);
+          nextPopulation.push(child);
+        }
+
+        population = nextPopulation;
+        trainingStateSnapshot = buildTrainingStateSnapshot(parsedConfig, population, completedGenerations);
+        publishTrainerStatus("generation-complete", true);
+      }
+    } catch (err) {
+      log("Trainer error: " + (err && err.message ? err.message : String(err)));
+    } finally {
+      trainingStateSnapshot = buildTrainingStateSnapshot(parsedConfig, population, completedGenerations);
+      trainingRunning = false;
+      clearControls();
+      setBridgeProfile(PROFILE_DEFAULT);
+      requestBridgeInfo();
+      setTrainingButtons(false);
+      ui.runText.textContent = "Training stopped";
+      ui.candidate.textContent = "-";
+      log("Training run finished.");
+      publishTrainerStatus("training-finished", true);
+    }
+  }
+
+  function stopTraining() {
+    if (!trainingRunning) {
+      return;
+    }
+    trainingRunning = false;
+    clearControls();
+    setBridgeProfile(PROFILE_DEFAULT);
+    log("Stop requested.");
+    publishTrainerStatus("training-stop-requested", true);
+  }
+
+  if (telemetryChannel) {
+    telemetryChannel.onmessage = function (event) {
+      handleBridgeMessage(event && event.data);
+    };
+  }
+
+  if (controlChannel) {
+    controlChannel.onmessage = function (event) {
+      handleBridgeMessage(event && event.data);
+    };
+  }
+
+  window.addEventListener("storage", function (event) {
+    if (event && event.key === STORAGE_KEY) {
+      readStorageSnapshot();
+    }
+  });
+
+  ui.startBtn.addEventListener("click", function () {
+    runTraining();
+  });
+
+  ui.stopBtn.addEventListener("click", function () {
+    stopTraining();
+  });
+
+  ui.resetBtn.addEventListener("click", function () {
+    pulseReset();
+    log("Sent reset pulse.");
+  });
+
+  ui.requestBtn.addEventListener("click", function () {
+    requestBridgeInfo();
+    log("Requested bridge info.");
+  });
+
+  setInterval(readStorageSnapshot, STORAGE_POLL_MS);
+  setInterval(sendListenerPing, LISTENER_PING_MS);
+  setInterval(function () {
+    publishTrainerStatus("heartbeat");
+  }, 700);
+
+  sendListenerPing();
+  readStorageSnapshot();
+  requestBridgeInfo();
+  updateBridgeProfile();
+  ui.runText.textContent = "Ready: " + TRACK_PROFILE + " (" + RUN_ID + ")";
+  ui.session.textContent = "0";
+  ui.evalsPerMin.textContent = "0.00";
+  ui.log.textContent = "";
+  log("Trainer channel: " + RUN_ID + " | track profile: " + TRACK_PROFILE);
+  if (TRACK_PROFILE === "summer1") {
+    log("Summer 1 penalties enabled: severe fall, depth, reset and stall penalties.");
+  }
+  publishTrainerStatus("trainer-ready");
+})();
+</script>
+</body>
+</html>
