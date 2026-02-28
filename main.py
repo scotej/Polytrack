@@ -3182,10 +3182,12 @@ class PythonGATrainer(threading.Thread):
     ) -> tuple[list[float], int]:
         best_item: tuple[list[float], CandidateMetrics] | None = None
         best_index: int = -1
+        pool_size = len(ranked)
         for _ in range(max(1, k)):
-            idx = self.rng.randrange(0, len(ranked))
-            if idx == exclude_index:
-                idx = (idx + 1) % len(ranked)
+            idx = self.rng.randrange(0, pool_size)
+            if exclude_index is not None and pool_size > 1:
+                while idx == exclude_index:
+                    idx = self.rng.randrange(0, pool_size)
             candidate = ranked[idx]
             if best_item is None or candidate[1].fitness > best_item[1].fitness:
                 best_item = candidate
@@ -3262,7 +3264,7 @@ class PythonGATrainer(threading.Thread):
         fall_y = -5.2
         hard_fail_y = -12.0
         hard_fail = False
-        contact_count = 4.0
+        contact_count = 4.0  # Constant: simplified sim assumes all wheels grounded
 
         for step in range(num_steps):
             planar_speed = speed / max_sim_speed * 3.0
@@ -3352,33 +3354,6 @@ class PythonGATrainer(threading.Thread):
 
         avg_speed = speed_sum / max(1, num_steps)
 
-        # Fitness uses the same formula as fitnessFromMetrics in the JS bridge.
-        score = 0.0
-        score += checkpoint * 17000.0
-        score += math.pow(max(0, checkpoint), 1.65) * 260.0
-        if checkpoint >= 55:
-            score += (checkpoint - 55) * 3200.0
-        score += distance_travelled * 120.0
-        score += max_dist_from_start * 220.0
-        score += avg_speed * 110.0
-        score += max_speed * 24.0
-        score -= collision_cost * 7.5
-        score -= airborne_frames * 1.2
-        score -= off_track_frames * cfg.fall_frame_penalty
-        score -= fall_events * cfg.fall_event_penalty
-        score -= reset_frames * cfg.reset_frame_penalty
-        score -= stall_frames * cfg.stall_frame_penalty
-        if started:
-            score += 800.0
-        if finished_frame is not None:
-            score += 350000.0
-            score -= finished_frame * 70.0
-        if min_y < fall_y:
-            score -= (fall_y - min_y) * cfg.fall_depth_penalty
-        if hard_fail:
-            score -= cfg.hard_fail_penalty
-        fitness = score
-
         # Derive checkpoint-based progress metrics.
         checkpoint_span = 12
         total_checkpoints = 10
@@ -3421,6 +3396,14 @@ class PythonGATrainer(threading.Thread):
             penalty_total += (fall_y - min_y) * cfg.fall_depth_penalty
         if hard_fail:
             penalty_total += cfg.hard_fail_penalty
+
+        # Fitness uses the same formula as fitnessFromMetrics in the JS bridge.
+        fitness = (
+            progress_reward + speed_reward + stability_reward + finish_reward
+            - penalty_total
+        )
+        if started:
+            fitness += 800.0
 
         return CandidateMetrics(
             fitness=fitness,
