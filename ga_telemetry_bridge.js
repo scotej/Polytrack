@@ -1,27 +1,77 @@
-/* PolyTrack GA telemetry bridge.
- * Hooks simulation worker updates and publishes a compact GA feature stream.
- * Transport: BroadcastChannel + localStorage fallback for cross-window reliability.
+/* PolyTrack GA telemetry/control bridge.
+ * - Hooks simulation worker updates and publishes GA-friendly telemetry.
+ * - Adds low-latency control commands for external GA trainers.
+ * - Transport: BroadcastChannel + localStorage fallback for reliability.
  */
 (function () {
   "use strict";
 
-  var CHANNEL_NAME = "polytrack_ga_telemetry_v1";
-  var STORAGE_KEY = "polytrack_ga_telemetry_latest_v1";
-  var ERROR_KEY = "polytrack_ga_telemetry_error_v1";
-  var LISTENER_KEY = "polytrack_ga_telemetry_listener_v1";
+  function readQueryParam(name) {
+    try {
+      var params = new URLSearchParams(window.location.search);
+      return params.get(name);
+    } catch (err) {
+      return null;
+    }
+  }
+
+  function readRunId() {
+    var raw = readQueryParam("gaRunId");
+    if (!raw) {
+      return "run1";
+    }
+    var normalized = String(raw).replace(/[^A-Za-z0-9_-]/g, "").slice(0, 40);
+    return normalized || "run1";
+  }
+
+  var RUN_ID = readRunId();
+  var TRACK_PROFILE = (readQueryParam("gaTrack") || "summer1").toLowerCase();
+
+  var TELEMETRY_CHANNEL_NAME = "polytrack_ga_telemetry_v1_" + RUN_ID;
+  var CONTROL_CHANNEL_NAME = "polytrack_ga_control_v1_" + RUN_ID;
+
+  var STORAGE_KEY = "polytrack_ga_telemetry_latest_v1_" + RUN_ID;
+  var ERROR_KEY = "polytrack_ga_telemetry_error_v1_" + RUN_ID;
+  var LISTENER_KEY = "polytrack_ga_telemetry_listener_v1_" + RUN_ID;
+
   var STATUS_INTERVAL_MS = 700;
   var STATUS_HEARTBEAT_MS = 1800;
   var INACTIVE_TIMEOUT_MS = 2000;
   var LISTENER_TTL_MS = 5000;
-  var TELEMETRY_EMIT_INTERVAL_MS = 250;
-  var STORAGE_TELEMETRY_MIN_INTERVAL_MS = 1200;
 
-  var channel = null;
+  var DEFAULT_TELEMETRY_EMIT_INTERVAL_MS = 250;
+  var MIN_TELEMETRY_EMIT_INTERVAL_MS = 16;
+  var MAX_TELEMETRY_EMIT_INTERVAL_MS = 2000;
+
+  var DEFAULT_CONTROL_MIN_INTERVAL_MS = 30;
+  var MIN_CONTROL_MIN_INTERVAL_MS = 8;
+  var MAX_CONTROL_MIN_INTERVAL_MS = 500;
+
+  var STORAGE_TELEMETRY_MIN_INTERVAL_MS = 1200;
+  var DEFAULT_CONTROL_TTL_MS = 160;
+  var MIN_CONTROL_TTL_MS = 40;
+  var MAX_CONTROL_TTL_MS = 5000;
+
+  var SIM_MESSAGE_TYPE_CONTROL_CAR = 6;
+
+  var telemetryChannel = null;
+  var controlChannel = null;
   try {
-    channel = new BroadcastChannel(CHANNEL_NAME);
+    telemetryChannel = new BroadcastChannel(TELEMETRY_CHANNEL_NAME);
   } catch (err) {
-    channel = null;
+    telemetryChannel = null;
   }
+  try {
+    controlChannel = new BroadcastChannel(CONTROL_CHANNEL_NAME);
+  } catch (err) {
+    controlChannel = null;
+  }
+
+  var runtimeConfig = {
+    emitIntervalMs: DEFAULT_TELEMETRY_EMIT_INTERVAL_MS,
+    detailLevel: "full",
+    controlMinIntervalMs: DEFAULT_CONTROL_MIN_INTERVAL_MS,
+  };
 
   var storageSeq = 0;
   var sessionId = 0;
@@ -33,12 +83,40 @@
   var lastListenerPingTick = 0;
   var hasActiveListener = false;
 
+  var activeSimulationWorker = null;
+
+  var controlOverride = null;
+  var controlOverrideExpiryTick = 0;
+  var controlOverrideCarId = null;
+  var pendingResetPulse = false;
+
+  var lastControlSentTick = 0;
+  var lastControlSentState = null;
+  var lastControlSentCarId = null;
+
   var lastFrameByCarId = Object.create(null);
   var lastPositionByCarId = Object.create(null);
 
   var hookSet = typeof WeakSet === "function" ? new WeakSet() : null;
-  var HOOK_FLAG = "__gaTelemetryHookedWorkerV1";
+  var HOOK_FLAG = "__gaTelemetryHookedWorkerV2";
+
   window.__polytrackGaTelemetryBridgeLoaded = true;
+  window.__polytrackGaRunId = RUN_ID;
+
+  function clampInt(value, minValue, maxValue, fallback) {
+    var n = Number(value);
+    if (!isFinite(n)) {
+      return fallback;
+    }
+    n = Math.round(n);
+    if (n < minValue) {
+      return minValue;
+    }
+    if (n > maxValue) {
+      return maxValue;
+    }
+    return n;
+  }
 
   function round(value, digits) {
     if (typeof value !== "number" || !isFinite(value)) {
@@ -98,7 +176,7 @@
     ) {
       return null;
     }
-    // Standard yaw extraction from quaternion.
+
     var sinyCosp = 2 * (w * y + x * z);
     var cosyCosp = 1 - 2 * (y * y + z * z);
     return Math.atan2(sinyCosp, cosyCosp);
@@ -113,6 +191,23 @@
       left: !!source.left,
       reset: !!source.reset,
     };
+  }
+
+  function normalizeControls(controls) {
+    return extractControls(controls);
+  }
+
+  function controlsEqual(a, b) {
+    if (!a || !b) {
+      return false;
+    }
+    return (
+      !!a.up === !!b.up &&
+      !!a.right === !!b.right &&
+      !!a.down === !!b.down &&
+      !!a.left === !!b.left &&
+      !!a.reset === !!b.reset
+    );
   }
 
   function estimatePlanarVelocity(state) {
@@ -171,7 +266,7 @@
     };
   }
 
-  function sanitizeState(state) {
+  function sanitizeStateCompact(state) {
     if (!state || typeof state !== "object") {
       return null;
     }
@@ -181,7 +276,56 @@
     var wheelSuspensionLength = safeArray(state.wheelSuspensionLength);
     var wheelSuspensionVelocity = safeArray(state.wheelSuspensionVelocity);
     var wheelContact = safeArray(state.wheelContact);
+
     var velocityEstimate = estimatePlanarVelocity(state);
+    var contactCount = countWheelContacts(wheelContact);
+
+    return {
+      id: state.id,
+      frames: state.frames,
+      speedKmh: round(state.speedKmh, 2),
+      hasStarted: !!state.hasStarted,
+      finishFrames: state.finishFrames,
+      nextCheckpointIndex: state.nextCheckpointIndex,
+      hasCheckpointToRespawnAt: !!state.hasCheckpointToRespawnAt,
+      position: {
+        x: round(state.position && state.position.x, 3),
+        y: round(state.position && state.position.y, 3),
+        z: round(state.position && state.position.z, 3),
+      },
+      yawRad: round(yawFromQuaternion(state.quaternion), 4),
+      controls: extractControls(state.controls),
+      collisions: {
+        impulseSum: round(sumNumbers(collisionImpulses), 3),
+      },
+      wheels: {
+        contactCount: contactCount,
+        skidAverage: round(averageNumbers(wheelSkidInfo), 4),
+        suspensionLengthAverage: round(averageNumbers(wheelSuspensionLength), 4),
+        suspensionVelocityAverage: round(averageNumbers(wheelSuspensionVelocity), 4),
+      },
+      derived: {
+        planarVxPerFrame: round(velocityEstimate.vx, 5),
+        planarVzPerFrame: round(velocityEstimate.vz, 5),
+        planarSpeedPerFrame: round(velocityEstimate.speed, 5),
+        airborne: contactCount < 4,
+      },
+    };
+  }
+
+  function sanitizeStateFull(state) {
+    if (!state || typeof state !== "object") {
+      return null;
+    }
+
+    var collisionImpulses = safeArray(state.collisionImpulses);
+    var wheelSkidInfo = safeArray(state.wheelSkidInfo);
+    var wheelSuspensionLength = safeArray(state.wheelSuspensionLength);
+    var wheelSuspensionVelocity = safeArray(state.wheelSuspensionVelocity);
+    var wheelContact = safeArray(state.wheelContact);
+
+    var velocityEstimate = estimatePlanarVelocity(state);
+    var contactCount = countWheelContacts(wheelContact);
 
     return {
       id: state.id,
@@ -208,17 +352,17 @@
         impulseSum: round(sumNumbers(collisionImpulses), 3),
       },
       wheels: {
-        contactCount: countWheelContacts(wheelContact),
-        skidInfo: wheelSkidInfo.map(function (v) {
-          return round(v, 4);
+        contactCount: contactCount,
+        skidInfo: wheelSkidInfo.map(function (value) {
+          return round(value, 4);
         }),
         skidAverage: round(averageNumbers(wheelSkidInfo), 4),
-        suspensionLength: wheelSuspensionLength.map(function (v) {
-          return round(v, 4);
+        suspensionLength: wheelSuspensionLength.map(function (value) {
+          return round(value, 4);
         }),
         suspensionLengthAverage: round(averageNumbers(wheelSuspensionLength), 4),
-        suspensionVelocity: wheelSuspensionVelocity.map(function (v) {
-          return round(v, 4);
+        suspensionVelocity: wheelSuspensionVelocity.map(function (value) {
+          return round(value, 4);
         }),
         suspensionVelocityAverage: round(averageNumbers(wheelSuspensionVelocity), 4),
       },
@@ -226,9 +370,16 @@
         planarVxPerFrame: round(velocityEstimate.vx, 5),
         planarVzPerFrame: round(velocityEstimate.vz, 5),
         planarSpeedPerFrame: round(velocityEstimate.speed, 5),
-        airborne: countWheelContacts(wheelContact) < 4,
+        airborne: contactCount < 4,
       },
     };
+  }
+
+  function sanitizeState(state) {
+    if (runtimeConfig.detailLevel === "compact") {
+      return sanitizeStateCompact(state);
+    }
+    return sanitizeStateFull(state);
   }
 
   function isMapState(state) {
@@ -255,12 +406,19 @@
 
   function publish(message, options) {
     var opts = options || {};
-    if (channel) {
-      channel.postMessage(message);
+
+    if (telemetryChannel) {
+      telemetryChannel.postMessage(message);
     }
+
+    if (opts.echoToControlChannel && controlChannel) {
+      controlChannel.postMessage(message);
+    }
+
     if (opts.persistStorage === false) {
       return;
     }
+
     if (message && message.type === "telemetry") {
       var now = Date.now();
       if (now - lastStorageTelemetryTick < STORAGE_TELEMETRY_MIN_INTERVAL_MS) {
@@ -268,6 +426,7 @@
       }
       lastStorageTelemetryTick = now;
     }
+
     try {
       storageSeq += 1;
       localStorage.setItem(
@@ -301,6 +460,8 @@
     publish(
       {
         type: "status",
+        runId: RUN_ID,
+        trackProfile: TRACK_PROFILE,
         active: !!active,
         reason: reason,
         sessionId: sessionId,
@@ -311,8 +472,32 @@
     lastStatusTick = Date.now();
   }
 
+  function pushBridgeConfig(reason) {
+    publish(
+      {
+        type: "bridge-config",
+        runId: RUN_ID,
+        trackProfile: TRACK_PROFILE,
+        reason: reason || "update",
+        config: {
+          emitIntervalMs: runtimeConfig.emitIntervalMs,
+          detailLevel: runtimeConfig.detailLevel,
+          controlMinIntervalMs: runtimeConfig.controlMinIntervalMs,
+        },
+        control: {
+          overrideActive: !!controlOverride,
+          overrideCarId: controlOverrideCarId,
+          resetPulsePending: pendingResetPulse,
+        },
+        sessionId: sessionId,
+        sentAt: Date.now(),
+      },
+      { persistStorage: false, echoToControlChannel: true }
+    );
+  }
+
   function shouldEmitTelemetry(now) {
-    return now - lastTelemetryEmitTick >= TELEMETRY_EMIT_INTERVAL_MS;
+    return now - lastTelemetryEmitTick >= runtimeConfig.emitIntervalMs;
   }
 
   function refreshListenerPresence(now) {
@@ -329,10 +514,186 @@
     hasActiveListener = latest > 0 && now - latest <= LISTENER_TTL_MS;
   }
 
-  function processWorkerMessage(data) {
-    if (!hasActiveListener) {
+  function hasAnyPressedControl(controls) {
+    if (!controls) {
+      return false;
+    }
+    return !!controls.up || !!controls.right || !!controls.down || !!controls.left || !!controls.reset;
+  }
+
+  function clearControlOverride(sendNeutral) {
+    if (
+      sendNeutral &&
+      activeSimulationWorker &&
+      typeof lastControlSentCarId === "number" &&
+      hasAnyPressedControl(lastControlSentState)
+    ) {
+      try {
+        activeSimulationWorker.postMessage({
+          messageType: SIM_MESSAGE_TYPE_CONTROL_CAR,
+          carId: lastControlSentCarId,
+          up: false,
+          right: false,
+          down: false,
+          left: false,
+          reset: false,
+        });
+      } catch (err) {
+        reportError("clear-neutral-control", err);
+      }
+    }
+
+    controlOverride = null;
+    controlOverrideExpiryTick = 0;
+    controlOverrideCarId = null;
+    pendingResetPulse = false;
+    lastControlSentState = {
+      up: false,
+      right: false,
+      down: false,
+      left: false,
+      reset: false,
+    };
+  }
+
+  function applyTelemetryProfile(data) {
+    if (!data || typeof data !== "object") {
       return;
     }
+
+    if (Object.prototype.hasOwnProperty.call(data, "emitIntervalMs")) {
+      runtimeConfig.emitIntervalMs = clampInt(
+        data.emitIntervalMs,
+        MIN_TELEMETRY_EMIT_INTERVAL_MS,
+        MAX_TELEMETRY_EMIT_INTERVAL_MS,
+        runtimeConfig.emitIntervalMs
+      );
+    }
+
+    if (typeof data.detailLevel === "string") {
+      if (data.detailLevel === "full" || data.detailLevel === "compact") {
+        runtimeConfig.detailLevel = data.detailLevel;
+      }
+    }
+
+    if (Object.prototype.hasOwnProperty.call(data, "controlMinIntervalMs")) {
+      runtimeConfig.controlMinIntervalMs = clampInt(
+        data.controlMinIntervalMs,
+        MIN_CONTROL_MIN_INTERVAL_MS,
+        MAX_CONTROL_MIN_INTERVAL_MS,
+        runtimeConfig.controlMinIntervalMs
+      );
+    }
+  }
+
+  function handleControlCommand(data) {
+    if (!data || typeof data !== "object") {
+      return;
+    }
+
+    if (data.type === "listener-ping") {
+      lastListenerPingTick = Date.now();
+      return;
+    }
+
+    if (data.type === "set-telemetry-profile") {
+      applyTelemetryProfile(data);
+      pushBridgeConfig("profile-updated");
+      return;
+    }
+
+    if (data.type === "set-controls") {
+      controlOverride = normalizeControls(data.controls);
+      controlOverrideExpiryTick =
+        Date.now() +
+        clampInt(data.ttlMs, MIN_CONTROL_TTL_MS, MAX_CONTROL_TTL_MS, DEFAULT_CONTROL_TTL_MS);
+      controlOverrideCarId = typeof data.carId === "number" ? data.carId : null;
+      pendingResetPulse = false;
+      return;
+    }
+
+    if (data.type === "pulse-reset") {
+      clearControlOverride(true);
+      pendingResetPulse = true;
+      controlOverride = {
+        up: false,
+        right: false,
+        down: false,
+        left: false,
+        reset: true,
+      };
+      controlOverrideExpiryTick =
+        Date.now() +
+        clampInt(data.ttlMs, MIN_CONTROL_TTL_MS, MAX_CONTROL_TTL_MS, 120);
+      controlOverrideCarId = typeof data.carId === "number" ? data.carId : null;
+      return;
+    }
+
+    if (data.type === "clear-controls") {
+      clearControlOverride(true);
+      return;
+    }
+
+    if (data.type === "request-bridge-info") {
+      pushBridgeConfig("info-request");
+    }
+  }
+
+  function applyControlOverride(now, selectedState) {
+    if (!activeSimulationWorker || !selectedState || typeof selectedState.id !== "number") {
+      return;
+    }
+
+    if (!controlOverride) {
+      return;
+    }
+
+    if (now > controlOverrideExpiryTick) {
+      clearControlOverride(true);
+      return;
+    }
+
+    var controls = controlOverride;
+    var carId = typeof controlOverrideCarId === "number" ? controlOverrideCarId : selectedState.id;
+
+    if (
+      now - lastControlSentTick < runtimeConfig.controlMinIntervalMs &&
+      carId === lastControlSentCarId &&
+      controlsEqual(controls, lastControlSentState)
+    ) {
+      return;
+    }
+
+    try {
+      activeSimulationWorker.postMessage({
+        messageType: SIM_MESSAGE_TYPE_CONTROL_CAR,
+        carId: carId,
+        up: !!controls.up,
+        right: !!controls.right,
+        down: !!controls.down,
+        left: !!controls.left,
+        reset: !!controls.reset,
+      });
+      lastControlSentTick = now;
+      lastControlSentCarId = carId;
+      lastControlSentState = {
+        up: !!controls.up,
+        right: !!controls.right,
+        down: !!controls.down,
+        left: !!controls.left,
+        reset: !!controls.reset,
+      };
+
+      if (pendingResetPulse) {
+        pendingResetPulse = false;
+        clearControlOverride(true);
+      }
+    } catch (err) {
+      reportError("control-postMessage", err);
+    }
+  }
+
+  function processWorkerMessage(data) {
     if (!data || typeof data !== "object" || !Array.isArray(data.carStates)) {
       return;
     }
@@ -343,40 +704,57 @@
     }
 
     var selectedState = null;
-    var activeNow = false;
     var selectedFrame = -1;
+    var selectedIsActive = false;
+    var activeNow = false;
+
     for (var i = 0; i < rawStates.length; i += 1) {
       var current = rawStates[i];
       if (!current || typeof current !== "object") {
         continue;
       }
-      var isActive = isMapState(current);
-      if (isActive) {
+
+      var currentIsActive = isMapState(current);
+      if (currentIsActive) {
         activeNow = true;
       }
+
       var frame = typeof current.frames === "number" ? current.frames : -1;
+
       if (!selectedState) {
         selectedState = current;
         selectedFrame = frame;
+        selectedIsActive = currentIsActive;
         continue;
       }
-      // Prefer active states and newer frame indices.
-      if (isActive && !isMapState(selectedState)) {
+
+      if (currentIsActive && !selectedIsActive) {
         selectedState = current;
         selectedFrame = frame;
+        selectedIsActive = true;
         continue;
       }
-      if (frame > selectedFrame) {
+
+      if (currentIsActive === selectedIsActive && frame > selectedFrame) {
         selectedState = current;
         selectedFrame = frame;
       }
     }
+
     if (!selectedState) {
       return;
     }
 
+    var now = Date.now();
+
+    // Apply trainer controls regardless of whether telemetry consumer is active.
+    applyControlOverride(now, selectedState);
+
+    if (!hasActiveListener) {
+      return;
+    }
+
     if (activeNow) {
-      var now = Date.now();
       lastActiveTick = now;
       if (!sessionActive) {
         sessionActive = true;
@@ -389,15 +767,19 @@
         if (!sanitized) {
           return;
         }
+
         publish(
           {
             type: "telemetry",
+            runId: RUN_ID,
+            trackProfile: TRACK_PROFILE,
             active: true,
             sessionId: sessionId,
+            detailLevel: runtimeConfig.detailLevel,
             sentAt: now,
             cars: [sanitized],
           },
-          { persistStorage: !channel }
+          { persistStorage: !telemetryChannel }
         );
         lastTelemetryEmitTick = now;
       }
@@ -408,6 +790,7 @@
     if (!worker || typeof worker.addEventListener !== "function") {
       return;
     }
+
     if (hookSet) {
       if (hookSet.has(worker)) {
         return;
@@ -419,6 +802,7 @@
       }
       worker[HOOK_FLAG] = true;
     }
+
     worker.addEventListener("message", function (event) {
       processWorkerMessage(event && event.data);
     });
@@ -432,6 +816,7 @@
 
   // Publish immediate heartbeat so diagnostics can confirm bridge startup.
   pushStatus(false, "bridge-loaded");
+  pushBridgeConfig("bridge-loaded");
 
   try {
     var nativeAddEventListener = NativeWorker.prototype.addEventListener;
@@ -442,6 +827,7 @@
         }
         return nativeAddEventListener.call(this, type, listener, options);
       };
+
       try {
         Object.defineProperty(NativeWorker.prototype, "addEventListener", {
           configurable: true,
@@ -465,10 +851,12 @@
           typeof message === "object" &&
           Object.prototype.hasOwnProperty.call(message, "messageType")
         ) {
+          activeSimulationWorker = this;
           attachToWorker(this);
         }
         return nativePostMessage.apply(this, arguments);
       };
+
       try {
         Object.defineProperty(NativeWorker.prototype, "postMessage", {
           configurable: true,
@@ -495,25 +883,28 @@
     reportError("patch-worker-constructor", err);
   }
 
-  if (channel) {
-    channel.onmessage = function (event) {
-      var data = event && event.data;
-      if (!data || typeof data !== "object") {
-        return;
-      }
-      if (data.type === "listener-ping") {
-        lastListenerPingTick = Date.now();
-      }
+  if (telemetryChannel) {
+    telemetryChannel.onmessage = function (event) {
+      handleControlCommand(event && event.data);
+    };
+  }
+
+  if (controlChannel) {
+    controlChannel.onmessage = function (event) {
+      handleControlCommand(event && event.data);
     };
   }
 
   setInterval(function () {
     var now = Date.now();
+
     refreshListenerPresence(now);
+
     if (sessionActive && now - lastActiveTick > INACTIVE_TIMEOUT_MS) {
       sessionActive = false;
       pushStatus(false, "menu-or-paused");
     }
+
     if (now - lastStatusTick > STATUS_HEARTBEAT_MS) {
       pushStatus(sessionActive, sessionActive ? "map-active" : "waiting-for-map");
     }
