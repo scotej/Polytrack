@@ -488,7 +488,7 @@ class BrowserRunManager:
                     var btns = Array.prototype.slice.call(document.querySelectorAll("button")).slice(0, 16);
                     for (var bi = 0; bi < btns.length; bi += 1) {
                       var text = String(btns[bi] && btns[bi].textContent ? btns[bi].textContent : "")
-                        .replace(/\s+/g, " ")
+                        .replace(/\\s+/g, " ")
                         .trim()
                         .toLowerCase();
                       if (text && uiButtons.indexOf(text) < 0) {
@@ -2782,7 +2782,11 @@ class TrainerUpdate:
 
 
 class PythonGATrainer(threading.Thread):
-    GENOME_SIZE = 65
+    FEATURE_COUNT = 12
+    OUTPUT_COUNT = 5
+    STRIDE = FEATURE_COUNT + 1  # weights + bias per output
+    GENE_CLAMP = 3.0
+    GENOME_SIZE = OUTPUT_COUNT * STRIDE  # 65
 
     def __init__(
         self,
@@ -2848,7 +2852,7 @@ class PythonGATrainer(threading.Thread):
     def _run_training(self) -> None:
         cfg = self.config
 
-        target = self._target_genome(self.track)
+        waypoints = self._generate_waypoints(self.track)
         population: list[list[float]]
         generation_start = 1
         eval_count = 0
@@ -2954,7 +2958,7 @@ class PythonGATrainer(threading.Thread):
                         self.stop_event.set()
                         break
                 if metrics is None:
-                    metrics = self._evaluate(genome, target)
+                    metrics = self._evaluate(genome, waypoints)
                 results.append((genome, metrics))
 
                 eval_count += 1
@@ -3047,8 +3051,8 @@ class PythonGATrainer(threading.Thread):
                 if diversity_inject_ratio > 0.0 and self.rng.random() < diversity_inject_ratio:
                     next_population.append(self._random_genome())
                     continue
-                parent_a = self._tournament_select(results, k=3)
-                parent_b = self._tournament_select(results, k=3)
+                parent_a, idx_a = self._tournament_select(results, k=3)
+                parent_b, _ = self._tournament_select(results, k=3, exclude_index=idx_a)
                 child = self._crossover(parent_a, parent_b)
                 self._mutate(child, adaptive_mutation_rate, adaptive_mutation_sigma)
                 next_population.append(child)
@@ -3134,10 +3138,19 @@ class PythonGATrainer(threading.Thread):
             )
         )
 
-    def _target_genome(self, track: str) -> list[float]:
+    def _generate_waypoints(self, track: str) -> list[tuple[float, float]]:
         seed = int.from_bytes(hashlib.sha256(track.encode("utf-8")).digest()[:8], "big")
         rng = random.Random(seed)
-        return [rng.uniform(-1.5, 1.5) for _ in range(self.GENOME_SIZE)]
+        waypoints: list[tuple[float, float]] = []
+        x, z = 0.0, 0.0
+        heading = 0.0
+        for _ in range(120):
+            step_len = rng.uniform(6.0, 14.0)
+            heading += rng.gauss(0.0, 0.18)
+            x += math.cos(heading) * step_len
+            z += math.sin(heading) * step_len
+            waypoints.append((x, z))
+        return waypoints
 
     def _random_genome(self) -> list[float]:
         return [self.rng.uniform(-1.0, 1.0) for _ in range(self.GENOME_SIZE)]
@@ -3157,7 +3170,7 @@ class PythonGATrainer(threading.Thread):
                 return None
             if not math.isfinite(v):
                 return None
-            out.append(max(-4.0, min(4.0, v)))
+            out.append(max(-self.GENE_CLAMP, min(self.GENE_CLAMP, v)))
         return out
 
     def _tournament_select(
@@ -3165,14 +3178,22 @@ class PythonGATrainer(threading.Thread):
         ranked: list[tuple[list[float], CandidateMetrics]],
         *,
         k: int,
-    ) -> list[float]:
+        exclude_index: int | None = None,
+    ) -> tuple[list[float], int]:
         best_item: tuple[list[float], CandidateMetrics] | None = None
+        best_index: int = -1
+        pool_size = len(ranked)
         for _ in range(max(1, k)):
-            candidate = ranked[self.rng.randrange(0, len(ranked))]
+            idx = self.rng.randrange(0, pool_size)
+            if exclude_index is not None and pool_size > 1:
+                while idx == exclude_index:
+                    idx = self.rng.randrange(0, pool_size)
+            candidate = ranked[idx]
             if best_item is None or candidate[1].fitness > best_item[1].fitness:
                 best_item = candidate
+                best_index = idx
         assert best_item is not None
-        return list(best_item[0])
+        return list(best_item[0]), best_index
 
     def _crossover(self, a: list[float], b: list[float]) -> list[float]:
         return [a[i] if self.rng.random() < 0.5 else b[i] for i in range(self.GENOME_SIZE)]
@@ -3181,30 +3202,165 @@ class PythonGATrainer(threading.Thread):
         for idx in range(len(genome)):
             if self.rng.random() < mutation_rate:
                 genome[idx] += self.rng.gauss(0.0, mutation_sigma)
-                genome[idx] = max(-3.0, min(3.0, genome[idx]))
+                genome[idx] = max(-self.GENE_CLAMP, min(self.GENE_CLAMP, genome[idx]))
 
-    def _evaluate(self, genome: list[float], target: list[float]) -> CandidateMetrics:
+    @staticmethod
+    def _policy_controls(
+        genome: list[float],
+        features: list[float],
+    ) -> dict[str, bool]:
+        fc = PythonGATrainer.FEATURE_COUNT
+        oc = PythonGATrainer.OUTPUT_COUNT
+        stride = fc + 1
+        outputs = [0.0] * oc
+        for o in range(oc):
+            base = o * stride
+            s = genome[base + fc]
+            for f in range(fc):
+                s += genome[base + f] * features[f]
+            outputs[o] = s
+        right_score = outputs[1]
+        left_score = outputs[3]
+        return {
+            "up": outputs[0] > 0.0,
+            "right": right_score > 0.2 and right_score > left_score + 0.02,
+            "down": outputs[2] > 0.65,
+            "left": left_score > 0.2 and left_score > right_score + 0.02,
+            "reset": outputs[4] > 1.6,
+        }
+
+    def _evaluate(self, genome: list[float], waypoints: list[tuple[float, float]]) -> CandidateMetrics:
         cfg = self.config
 
-        diff_sq_sum = 0.0
-        alignment_sum = 0.0
-        for g_val, t_val in zip(genome, target, strict=False):
-            d = g_val - t_val
-            diff_sq_sum += d * d
-            alignment_sum += 1.0 - min(1.0, abs(d) / 3.0)
+        # Simple 2D kinematic simulation using the genome as a neural-network policy.
+        num_steps = 300
+        dt = 0.10
+        accel = 4.5
+        brake = 3.0
+        turn_rate = 0.07
+        friction = 0.985
+        max_sim_speed = 320.0
 
-        diff_mse = diff_sq_sum / len(genome)
-        alignment = alignment_sum / len(genome)
+        x, z = 0.0, 0.0
+        yaw = 0.0
+        speed = 0.0
+        max_speed = 0.0
+        speed_sum = 0.0
+        checkpoint = 0
+        collision_cost = 0.0
+        airborne_frames = 0
+        off_track_frames = 0
+        fall_events = 0
+        reset_frames = 0
+        stall_frames = 0
+        distance_travelled = 0.0
+        max_dist_from_start = 0.0
+        was_off_track = False
+        started = False
+        finished_frame: int | None = None
+        min_y = 0.0
+        prev_checkpoint = 0
 
-        noise = self.rng.gauss(0.0, 1.0)
-        checkpoint_raw = 126.0 * alignment - diff_mse * 18.0 + noise * 2.8
-        checkpoint = int(max(0, min(120, round(checkpoint_raw))))
+        fall_y = -5.2
+        hard_fail_y = -12.0
+        hard_fail = False
+        contact_count = 4.0  # Constant: simplified sim assumes all wheels grounded
+
+        for step in range(num_steps):
+            planar_speed = speed / max_sim_speed * 3.0
+            features = [
+                max(-2.0, min(2.0, speed / max_sim_speed)),
+                max(-2.0, min(2.0, planar_speed / 3.0)),
+                max(-2.0, min(2.0, checkpoint / 60.0)),
+                math.sin(yaw),
+                math.cos(yaw),
+                max(-2.0, min(2.0, contact_count / 4.0)),
+                0.0,
+                0.5,
+                0.0,
+                max(-2.0, min(2.0, collision_cost / 40.0)),
+                1.0 if off_track_frames > 0 and was_off_track else 0.0,
+                1.0 if started else 0.0,
+            ]
+
+            controls = self._policy_controls(genome, features)
+
+            if controls["up"]:
+                speed = min(max_sim_speed, speed + accel)
+                started = True
+            if controls["down"]:
+                speed = max(0.0, speed - brake)
+            if controls["left"]:
+                yaw -= turn_rate
+            if controls["right"]:
+                yaw += turn_rate
+            if controls["reset"]:
+                reset_frames += 1
+                speed = 0.0
+
+            speed *= friction
+            dx = math.cos(yaw) * speed * dt
+            dz = math.sin(yaw) * speed * dt
+            seg = math.sqrt(dx * dx + dz * dz)
+            x += dx
+            z += dz
+            distance_travelled += seg
+
+            dist_from_start = math.sqrt(x * x + z * z)
+            if dist_from_start > max_dist_from_start:
+                max_dist_from_start = dist_from_start
+
+            speed_sum += speed
+            if speed > max_speed:
+                max_speed = speed
+
+            # Check checkpoints
+            if checkpoint < len(waypoints):
+                wp = waypoints[checkpoint]
+                dist_to_wp = math.sqrt((x - wp[0]) ** 2 + (z - wp[1]) ** 2)
+                if dist_to_wp < 10.0:
+                    checkpoint += 1
+                    stall_frames = 0
+
+            if checkpoint == prev_checkpoint and speed < 12.0:
+                stall_frames += 1
+            prev_checkpoint = checkpoint
+
+            # Simulate off-track: car deviating far from the next waypoint line
+            if checkpoint < len(waypoints):
+                wp = waypoints[checkpoint]
+                lateral_dist = math.sqrt((x - wp[0]) ** 2 + (z - wp[1]) ** 2)
+                sim_y = 0.0 - max(0.0, (lateral_dist - 30.0)) * 0.35
+            else:
+                sim_y = 0.0
+            if sim_y < min_y:
+                min_y = sim_y
+            if sim_y < fall_y:
+                off_track_frames += 1
+                if not was_off_track:
+                    fall_events += 1
+                was_off_track = True
+            else:
+                was_off_track = False
+            if sim_y < hard_fail_y:
+                hard_fail = True
+
+            # Finish detection (only if not in abort state)
+            if checkpoint >= 118 and finished_frame is None and not hard_fail and off_track_frames <= 180:
+                finished_frame = step
+
+            if hard_fail or off_track_frames > 180:
+                break
+
+        actual_steps = min(step + 1, num_steps) if num_steps > 0 else 1
+        avg_speed = speed_sum / max(1, actual_steps)
+
+        # Derive checkpoint-based progress metrics.
+        checkpoint_span = 12
+        total_checkpoints = 10
         track_progress_pct = max(0.0, min(100.0, (checkpoint / 120.0) * 100.0))
         first_checkpoint_progress_pct = max(0.0, min(100.0, (checkpoint / 12.0) * 100.0))
         distance_to_first_checkpoint = max(0.0, (12.0 - checkpoint) / 12.0)
-
-        checkpoint_span = 12
-        total_checkpoints = 10
         checkpoints_cleared = int(max(0, min(total_checkpoints, checkpoint // checkpoint_span)))
         if checkpoints_cleared >= total_checkpoints:
             next_checkpoint_index = total_checkpoints
@@ -3218,60 +3374,40 @@ class PythonGATrainer(threading.Thread):
             checkpoint_leg_progress_pct = max(0.0, min(100.0, leg_ratio * 100.0))
             distance_to_next_checkpoint_pct = max(0.0, 100.0 - checkpoint_leg_progress_pct)
 
-        avg_speed = max(0.0, min(330.0, 210 * alignment - diff_mse * 18 + noise * 5.5))
-        max_speed = max(0.0, min(370.0, avg_speed + 20 + self.rng.random() * 35))
-
-        collision_cost = max(0.0, diff_mse * 7.5 + abs(noise) * 0.8)
-        airborne_frames = max(0, int(diff_mse * 8 + self.rng.random() * 4))
-
-        fall_base = diff_mse * 3.8 + max(0.0, 1.0 - alignment) * 4.4 + abs(noise) * 0.08
-        fall_events = max(0, int(fall_base + self.rng.random() * 0.7 - 0.55))
-        off_track_frames = max(0, int(diff_mse * 36 + fall_events * 11 + self.rng.random() * 8))
-        reset_frames = max(0, int(diff_mse * 6 + self.rng.random() * 3))
-
-        stall_frames = max(
-            0,
-            int((1.0 - min(1.0, avg_speed / 170.0)) * 35 + diff_mse * 5 + self.rng.random() * 7),
-        )
-
-        min_y = -1.0 - diff_mse * 2.8 - fall_events * 0.45 + self.rng.gauss(0.0, 0.35)
-        hard_fail = bool(min_y < -12.0 or fall_events > 9)
-
-        finish_frame: int | None
-        if checkpoint >= 118 and fall_events <= 1 and avg_speed > 145 and not hard_fail:
-            finish_frame = max(55, int(950 - alignment * 640 + diff_mse * 44 + self.rng.random() * 20))
-        else:
-            finish_frame = None
-
-        progress_reward = track_progress_pct * 1400.0
-        checkpoint_reward = checkpoints_cleared * 110000.0 + checkpoint_leg_progress_pct * 850.0
-        speed_reward = avg_speed * 160.0 + max_speed * 38.0
-        stability_reward = max(0.0, (1.0 - min(1.0, collision_cost / 18.0))) * 12000.0
-        stability_reward += max(0.0, 4200.0 - airborne_frames * 90.0)
+        progress_reward = checkpoint * 17000.0 + math.pow(max(0, checkpoint), 1.65) * 260.0
+        if checkpoint >= 55:
+            progress_reward += (checkpoint - 55) * 3200.0
+        progress_reward += distance_travelled * 120.0 + max_dist_from_start * 220.0
+        speed_reward = avg_speed * 110.0 + max_speed * 24.0
+        # checkpoint_reward and stability_reward are not part of the JS
+        # fitnessFromMetrics function; kept as zero so reported metrics stay
+        # consistent but do not affect the fitness score.
+        checkpoint_reward = 0.0
+        stability_reward = 0.0
         finish_reward = 0.0
+        if finished_frame is not None:
+            finish_reward += 350000.0
+            finish_reward -= finished_frame * 70.0
 
         penalty_total = 0.0
-        penalty_total += collision_cost * 8.0
-        penalty_total += airborne_frames * 2.0
+        penalty_total += collision_cost * 7.5
+        penalty_total += airborne_frames * 1.2
         penalty_total += off_track_frames * cfg.fall_frame_penalty
         penalty_total += fall_events * cfg.fall_event_penalty
         penalty_total += reset_frames * cfg.reset_frame_penalty
         penalty_total += stall_frames * cfg.stall_frame_penalty
-        penalty_total += distance_to_next_checkpoint_pct * 180.0
-
-        if finish_frame is not None:
-            finish_reward += 1_100_000.0
-            finish_reward += max(0.0, 2200.0 - float(finish_frame))
-            finish_reward -= finish_frame * 180.0
-            if fall_events == 0 and reset_frames == 0:
-                finish_reward += 140_000.0
-
-        if min_y < -5.2:
-            penalty_total += (-5.2 - min_y) * cfg.fall_depth_penalty
+        if min_y < fall_y:
+            penalty_total += (fall_y - min_y) * cfg.fall_depth_penalty
         if hard_fail:
             penalty_total += cfg.hard_fail_penalty
 
-        fitness = progress_reward + checkpoint_reward + speed_reward + stability_reward + finish_reward - penalty_total
+        # Fitness uses the same formula as fitnessFromMetrics in the JS bridge.
+        fitness = (
+            progress_reward + speed_reward + stability_reward + finish_reward
+            - penalty_total
+        )
+        if started:
+            fitness += 800.0
 
         return CandidateMetrics(
             fitness=fitness,
@@ -3283,7 +3419,7 @@ class PythonGATrainer(threading.Thread):
             next_checkpoint_index=next_checkpoint_index,
             checkpoint_leg_progress_pct=checkpoint_leg_progress_pct,
             distance_to_next_checkpoint_pct=distance_to_next_checkpoint_pct,
-            finish_frame=finish_frame,
+            finish_frame=finished_frame,
             avg_speed=avg_speed,
             max_speed=max_speed,
             progress_reward=progress_reward,
@@ -4530,10 +4666,20 @@ class ControlCenterGUI:
         hard_fail = bool(result.get("hardFail", False))
 
         fall_y = -5.2 if track == "summer1" else -4.0
-        progress_reward = max_checkpoint * 15000.0 + distance_travelled * 140.0 + max_distance_from_start * 220.0
-        checkpoint_reward = checkpoints_cleared * 8500.0 + checkpoint_leg_progress_pct * 75.0
+        # Fallback fitness matches the JavaScript fitnessFromMetrics formula.
+        progress_reward = (
+            max_checkpoint * 17000.0
+            + math.pow(max(0, max_checkpoint), 1.65) * 260.0
+            + distance_travelled * 120.0
+            + max_distance_from_start * 220.0
+        )
+        if max_checkpoint >= 55:
+            progress_reward += (max_checkpoint - 55) * 3200.0
+        # JS fitnessFromMetrics does not add separate checkpoint or stability bonuses;
+        # keep these as zero so the fallback fitness matches JS scoring.
+        checkpoint_reward = 0.0
         speed_reward = avg_speed * 110.0 + max_speed * 24.0
-        stability_reward = max(0.0, 800.0 - collision_cost * 2.5)
+        stability_reward = 0.0
         finish_reward = 0.0
         if finish_frame is not None:
             finish_reward += 350000.0
