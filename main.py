@@ -2852,7 +2852,7 @@ class PythonGATrainer(threading.Thread):
     def _run_training(self) -> None:
         cfg = self.config
 
-        target = self._generate_waypoints(self.track)
+        waypoints = self._generate_waypoints(self.track)
         population: list[list[float]]
         generation_start = 1
         eval_count = 0
@@ -2958,7 +2958,7 @@ class PythonGATrainer(threading.Thread):
                         self.stop_event.set()
                         break
                 if metrics is None:
-                    metrics = self._evaluate(genome, target)
+                    metrics = self._evaluate(genome, waypoints)
                 results.append((genome, metrics))
 
                 eval_count += 1
@@ -3345,14 +3345,15 @@ class PythonGATrainer(threading.Thread):
             if sim_y < hard_fail_y:
                 hard_fail = True
 
-            # Finish detection
-            if checkpoint >= 118 and finished_frame is None:
+            # Finish detection (only if not in abort state)
+            if checkpoint >= 118 and finished_frame is None and not hard_fail and off_track_frames <= 180:
                 finished_frame = step
 
             if hard_fail or off_track_frames > 180:
                 break
 
-        avg_speed = speed_sum / max(1, num_steps)
+        actual_steps = min(step + 1, num_steps) if num_steps > 0 else 1
+        avg_speed = speed_sum / max(1, actual_steps)
 
         # Derive checkpoint-based progress metrics.
         checkpoint_span = 12
@@ -3378,8 +3379,11 @@ class PythonGATrainer(threading.Thread):
             progress_reward += (checkpoint - 55) * 3200.0
         progress_reward += distance_travelled * 120.0 + max_dist_from_start * 220.0
         speed_reward = avg_speed * 110.0 + max_speed * 24.0
-        checkpoint_reward = checkpoints_cleared * 8500.0 + checkpoint_leg_progress_pct * 75.0
-        stability_reward = max(0.0, 800.0 - collision_cost * 2.5)
+        # checkpoint_reward and stability_reward are not part of the JS
+        # fitnessFromMetrics function; kept as zero so reported metrics stay
+        # consistent but do not affect the fitness score.
+        checkpoint_reward = 0.0
+        stability_reward = 0.0
         finish_reward = 0.0
         if finished_frame is not None:
             finish_reward += 350000.0
@@ -4671,9 +4675,11 @@ class ControlCenterGUI:
         )
         if max_checkpoint >= 55:
             progress_reward += (max_checkpoint - 55) * 3200.0
-        checkpoint_reward = checkpoints_cleared * 8500.0 + checkpoint_leg_progress_pct * 75.0
+        # JS fitnessFromMetrics does not add separate checkpoint or stability bonuses;
+        # keep these as zero so the fallback fitness matches JS scoring.
+        checkpoint_reward = 0.0
         speed_reward = avg_speed * 110.0 + max_speed * 24.0
-        stability_reward = max(0.0, 800.0 - collision_cost * 2.5)
+        stability_reward = 0.0
         finish_reward = 0.0
         if finish_frame is not None:
             finish_reward += 350000.0
