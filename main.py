@@ -232,6 +232,11 @@ class RunWindow:
     launched_at: float
     url: str
     window_handle: str | None = None
+    headless: bool = False
+    status: str = "queued"
+    progress_pct: float = 0.0
+    detail: str = "Pending launch"
+    updated_at: float = field(default_factory=time.time)
 
 
 class BrowserRunManager:
@@ -240,12 +245,49 @@ class BrowserRunManager:
         self.runs: dict[str, RunWindow] = {}
         self.selenium_drivers: dict[str, object] = {}
 
+    def _set_run_state(
+        self,
+        run_id: str,
+        *,
+        progress_pct: float | None = None,
+        status: str | None = None,
+        detail: str | None = None,
+    ) -> None:
+        run = self.runs.get(run_id)
+        if run is None:
+            return
+        if progress_pct is not None:
+            run.progress_pct = max(0.0, min(100.0, float(progress_pct)))
+        if status is not None:
+            run.status = str(status)
+        if detail is not None:
+            run.detail = str(detail)
+        run.updated_at = time.time()
+
+    def _run_alive(self, run: RunWindow) -> bool:
+        if run.run_id in self.selenium_drivers:
+            driver = self.selenium_drivers.get(run.run_id)
+            if driver is None:
+                return False
+            try:
+                return len(driver.window_handles) > 0
+            except Exception:
+                return False
+        if run.process is None:
+            # Default browser launches are external; treat them as alive while tracked.
+            return True
+        return run.process.poll() is None
+
     def _supports_selenium_launch(self, spec: BrowserSpec | None) -> bool:
         if not SELENIUM_AVAILABLE:
             return False
         if spec is None:
             return False
         return spec.name in {"chrome", "chromium", "edge"}
+
+    @staticmethod
+    def _is_worker_run(run_id: str) -> bool:
+        return str(run_id).strip().lower() != "run1"
 
     @staticmethod
     def _track_button_label(track: str) -> str | None:
@@ -256,7 +298,7 @@ class BrowserRunManager:
         num = match.group(2)
         return f"{season} {num}"
 
-    def _auto_start_track_in_window(self, *, driver, track: str, timeout_s: float = 35.0) -> bool:
+    def _auto_start_track_in_window(self, *, driver, track: str, timeout_s: float = 16.0) -> bool:
         if driver is None:
             return False
         if WebDriverWait is None or EC is None or By is None:
@@ -285,28 +327,34 @@ class BrowserRunManager:
             except Exception:
                 return False
 
-        for attempt in range(1, 4):
+        main_menu_timeout = max(1.5, min(timeout_s, 5.5))
+        tracks_timeout = max(1.2, min(timeout_s, 3.0))
+        choose_track_timeout = max(2.0, min(timeout_s, 4.5))
+        play_timeout = max(2.0, min(timeout_s, 4.0))
+        map_started_timeout = max(1.5, min(timeout_s, 3.2))
+
+        for attempt in range(1, 3):
             # If map is already active in this window, done.
-            if map_started(1.2):
+            if map_started(min(1.0, map_started_timeout)):
                 return True
 
             # If we are already on track detail page, this starts immediately.
-            if click("//button[contains(@class,'play') and normalize-space()='Play']", 1.5):
-                if map_started(3.5):
+            if click("//button[contains(@class,'play') and normalize-space()='Play']", play_timeout):
+                if map_started(map_started_timeout):
                     return True
 
             # Open track browser from main menu if needed.
-            click("//button[normalize-space()='Play']", min(timeout_s, 12.0))
-            click("//button[contains(.,'Official tracks') or contains(.,'Official Tracks')]", 2.5)
+            click("//button[normalize-space()='Play']", main_menu_timeout)
+            click("//button[contains(.,'Official tracks') or contains(.,'Official Tracks')]", tracks_timeout)
 
             # Select requested official track and start.
-            clicked_track = click(f"//button[contains(.,'{track_label}')]", 8.0)
-            clicked_play = click("//button[contains(@class,'play') and normalize-space()='Play']", 8.0)
+            clicked_track = click(f"//button[contains(.,'{track_label}')]", choose_track_timeout)
+            clicked_play = click("//button[contains(@class,'play') and normalize-space()='Play']", play_timeout)
 
-            if (clicked_track or clicked_play) and map_started(4.0):
+            if (clicked_track or clicked_play) and map_started(map_started_timeout):
                 return True
 
-            time.sleep(0.8 * attempt)
+            time.sleep(0.35 * attempt)
 
         self.logger("Auto-start failed in one window: unable to reach active map state")
         return False
@@ -363,9 +411,36 @@ class BrowserRunManager:
     def pick_main_run_id(self) -> str | None:
         if not self.runs:
             return None
-        # Prefer run1 if available; otherwise pick lexicographically first.
+        # Prefer non-headless run1; otherwise pick first visible run, then fallback.
+        visible = [run_id for run_id, run in self.runs.items() if not run.headless]
+        if visible:
+            keys = sorted(visible, key=lambda run_id: (0 if run_id == "run1" else 1, run_id))
+            return keys[0]
         keys = sorted(self.runs.keys(), key=lambda run_id: (0 if run_id == "run1" else 1, run_id))
-        return keys[0]
+        return keys[0] if keys else None
+
+    def pick_focus_run_id(self) -> str | None:
+        if not self.runs:
+            return None
+
+        # Best target for Pause+ShowBest is a visible Selenium-backed run.
+        visible_selenium = [
+            run_id
+            for run_id, run in self.runs.items()
+            if (not run.headless and run_id in self.selenium_drivers)
+        ]
+        if visible_selenium:
+            return sorted(visible_selenium, key=lambda run_id: (0 if run_id == "run1" else 1, run_id))[0]
+
+        visible_any = [run_id for run_id, run in self.runs.items() if not run.headless]
+        if visible_any:
+            return sorted(visible_any, key=lambda run_id: (0 if run_id == "run1" else 1, run_id))[0]
+
+        selenium_any = [run_id for run_id in self.runs.keys() if run_id in self.selenium_drivers]
+        if selenium_any:
+            return sorted(selenium_any, key=lambda run_id: (0 if run_id == "run1" else 1, run_id))[0]
+
+        return self.pick_main_run_id()
 
     def focus_and_prepare_run(self, *, run_id: str, track: str, show_instructions: bool = True) -> bool:
         run = self.runs.get(run_id)
@@ -375,18 +450,30 @@ class BrowserRunManager:
         driver = self.selenium_drivers.get(run_id)
         if driver is not None:
             try:
+                if run.window_handle:
+                    driver.switch_to.window(run.window_handle)
+            except Exception:
+                pass
+            try:
                 driver.execute_script("window.focus();")
             except Exception:
-                return False
+                pass
 
             self._auto_start_track_in_window(driver=driver, track=track, timeout_s=22.0)
             if show_instructions:
                 self._inject_browser_instructions(driver=driver, track=track)
+            self._set_run_state(
+                run_id,
+                progress_pct=100.0,
+                status="focused",
+                detail=f"Main window focused on {track}",
+            )
             return True
 
         # Fallback for non-Selenium launches: open the URL again as best effort.
         try:
             webbrowser.open(run.url, new=1)
+            self._set_run_state(run_id, status="focused", detail="Focused via default browser open")
             return True
         except Exception:
             return False
@@ -427,12 +514,15 @@ class BrowserRunManager:
         track: str,
         urls: list[tuple[str, str]],
         auto_start_track: bool,
+        headless_workers: bool,
     ) -> list[RunWindow]:
         if webdriver is None:
             raise RuntimeError("Selenium WebDriver is unavailable")
 
         launched: list[RunWindow] = []
         for idx, (run_id, url) in enumerate(urls):
+            _ = idx
+            is_headless = bool(headless_workers and self._is_worker_run(run_id))
             profile_dir = tempfile.mkdtemp(prefix=f"polytrack_selenium_{run_id}_")
             options = webdriver.ChromeOptions()
             options.binary_location = spec.executable
@@ -445,12 +535,16 @@ class BrowserRunManager:
             options.add_argument("--no-default-browser-check")
             options.add_argument("--no-first-run")
             options.add_argument("--window-size=1280,860")
-
-            col = idx % 4
-            row = idx // 4
-            x_pos = 28 + col * 420
-            y_pos = 80 + row * 320
-            options.add_argument(f"--window-position={x_pos},{y_pos}")
+            if is_headless:
+                # Keep one visual main run and run workers without UI load.
+                options.add_argument("--headless=new")
+                options.add_argument("--disable-gpu")
+            else:
+                col = idx % 4
+                row = idx // 4
+                x_pos = 28 + col * 420
+                y_pos = 80 + row * 320
+                options.add_argument(f"--window-position={x_pos},{y_pos}")
 
             # Keep Selenium-run browser stable across environments.
             options.add_experimental_option("excludeSwitches", ["enable-automation"])
@@ -473,23 +567,63 @@ class BrowserRunManager:
                 launched_at=time.time(),
                 url=url,
                 window_handle=handle,
+                headless=is_headless,
+                status="launched",
+                progress_pct=52.0,
+                detail="Browser launched and page loaded",
             )
             launched.append(run)
             self.runs[run_id] = run
 
         if auto_start_track:
+            main_run_id = None
             for run in launched:
+                if not run.headless:
+                    main_run_id = run.run_id
+                    break
+            for run in launched:
+                if main_run_id is not None and run.run_id != main_run_id:
+                    self._set_run_state(
+                        run.run_id,
+                        progress_pct=100.0,
+                        status="ready",
+                        detail="Headless worker launched (no UI map click required)",
+                    )
+                    continue
+
                 driver = self.selenium_drivers.get(run.run_id)
-                ok = self._auto_start_track_in_window(driver=driver, track=track)
+                self._set_run_state(run.run_id, progress_pct=76.0, status="starting", detail=f"Starting {track}")
+                ok = self._auto_start_track_in_window(driver=driver, track=track, timeout_s=14.0)
                 if ok:
+                    self._set_run_state(run.run_id, progress_pct=100.0, status="ready", detail=f"{track} started")
                     self.logger(f"{run.run_id}: auto-started {track}")
                 else:
+                    self._set_run_state(
+                        run.run_id,
+                        progress_pct=68.0,
+                        status="manual",
+                        detail=f"Auto-start failed for {track}",
+                    )
                     self.logger(f"{run.run_id}: auto-start failed, manual start may be required")
+        else:
+            for run in launched:
+                self._set_run_state(
+                    run.run_id,
+                    progress_pct=64.0,
+                    status="waiting",
+                    detail="Waiting for manual Play/start",
+                )
 
         # Put clear instructions on the primary run window.
         if launched:
-            first_driver = self.selenium_drivers.get(launched[0].run_id)
-            self._inject_browser_instructions(driver=first_driver, track=track)
+            main_run = next((run for run in launched if not run.headless), launched[0])
+            main_driver = self.selenium_drivers.get(main_run.run_id)
+            self._inject_browser_instructions(driver=main_driver, track=track)
+            self._set_run_state(
+                main_run.run_id,
+                status="main-ready",
+                detail=f"Main instance ready on {track}",
+            )
 
         return launched
 
@@ -498,11 +632,17 @@ class BrowserRunManager:
         *,
         spec: BrowserSpec | None,
         urls: list[tuple[str, str]],
+        headless_workers: bool,
     ) -> list[RunWindow]:
         launched: list[RunWindow] = []
 
         for idx, (run_id, url) in enumerate(urls):
+            _ = idx
+            is_headless = bool(headless_workers and self._is_worker_run(run_id))
             if spec is None:
+                if is_headless:
+                    self.logger(f"{run_id}: default-browser mode cannot run headless worker; skipped")
+                    continue
                 webbrowser.open(url, new=1)
                 run = RunWindow(
                     run_id=run_id,
@@ -510,6 +650,10 @@ class BrowserRunManager:
                     profile_dir=None,
                     launched_at=time.time(),
                     url=url,
+                    headless=False,
+                    status="launched",
+                    progress_pct=60.0,
+                    detail="Launched in default browser",
                 )
                 launched.append(run)
                 self.runs[run_id] = run
@@ -517,18 +661,42 @@ class BrowserRunManager:
 
             profile_dir = tempfile.mkdtemp(prefix=f"polytrack_{run_id}_")
             if spec.chromium_family:
-                cmd = [spec.executable, *chromium_flags(profile_dir, idx), url]
+                if is_headless:
+                    cmd = [
+                        spec.executable,
+                        f"--user-data-dir={profile_dir}",
+                        "--no-first-run",
+                        "--no-default-browser-check",
+                        "--disable-background-timer-throttling",
+                        "--disable-renderer-backgrounding",
+                        "--disable-backgrounding-occluded-windows",
+                        "--disable-sync",
+                        "--mute-audio",
+                        "--autoplay-policy=no-user-gesture-required",
+                        "--disable-features=TranslateUI,MediaRouter",
+                        "--headless=new",
+                        "--disable-gpu",
+                        url,
+                    ]
+                else:
+                    cmd = [spec.executable, *chromium_flags(profile_dir, idx), url]
             elif spec.name == "firefox":
                 cmd = [
                     spec.executable,
                     "-no-remote",
-                    "-new-window",
                     "-profile",
                     profile_dir,
-                    url,
                 ]
+                if is_headless:
+                    cmd.append("-headless")
+                else:
+                    cmd.append("-new-window")
+                cmd.append(url)
             else:
                 cmd = [spec.executable, url]
+                if is_headless:
+                    self.logger(f"{run_id}: browser does not support explicit headless mode; launched visible")
+                    is_headless = False
 
             proc = subprocess.Popen(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
             run = RunWindow(
@@ -537,6 +705,10 @@ class BrowserRunManager:
                 profile_dir=profile_dir,
                 launched_at=time.time(),
                 url=url,
+                headless=is_headless,
+                status="launched",
+                progress_pct=58.0 if is_headless else 62.0,
+                detail=("Headless worker launched" if is_headless else "Visible instance launched"),
             )
             launched.append(run)
             self.runs[run_id] = run
@@ -551,6 +723,7 @@ class BrowserRunManager:
         track: str,
         run_count: int,
         auto_start_track: bool,
+        headless_workers: bool,
     ) -> list[RunWindow]:
         self.stop_all()
 
@@ -573,11 +746,38 @@ class BrowserRunManager:
 
         if self._supports_selenium_launch(spec):
             try:
+                if headless_workers and len(urls) > 1:
+                    main_url = [urls[0]]
+                    worker_urls = urls[1:]
+
+                    launched_main = self._launch_with_selenium(
+                        spec=spec,  # type: ignore[arg-type]
+                        track=track,
+                        urls=main_url,
+                        auto_start_track=auto_start_track,
+                        headless_workers=False,
+                    )
+                    launched_workers = self._launch_with_subprocess(
+                        spec=spec,  # type: ignore[arg-type]
+                        urls=worker_urls,
+                        headless_workers=True,
+                    )
+
+                    for run in launched_workers:
+                        self._set_run_state(
+                            run.run_id,
+                            progress_pct=100.0,
+                            status="ready",
+                            detail=f"Headless worker ready for {track}",
+                        )
+                    return launched_main + launched_workers
+
                 return self._launch_with_selenium(
                     spec=spec,  # type: ignore[arg-type]
                     track=track,
                     urls=urls,
                     auto_start_track=auto_start_track,
+                    headless_workers=headless_workers,
                 )
             except Exception as err:
                 self.logger(f"Selenium launch failed: {err}. Falling back to direct browser launch.")
@@ -588,7 +788,7 @@ class BrowserRunManager:
                 "Auto-start requires Selenium with Chromium/Edge. Current launch path cannot auto-click map UI."
             )
 
-        return self._launch_with_subprocess(spec=spec, urls=urls)
+        return self._launch_with_subprocess(spec=spec, urls=urls, headless_workers=headless_workers)
 
     def running_count(self) -> int:
         alive = 0
@@ -607,6 +807,44 @@ class BrowserRunManager:
             elif run.process.poll() is None:
                 alive += 1
         return alive
+
+    def has_visible_run(self) -> bool:
+        for run in self.runs.values():
+            if run.headless:
+                continue
+            if self._run_alive(run):
+                return True
+        return False
+
+    def get_instance_progress_rows(self) -> list[dict[str, object]]:
+        rows: list[dict[str, object]] = []
+        main_run_id = self.pick_main_run_id()
+
+        for run_id in sorted(self.runs.keys()):
+            run = self.runs[run_id]
+            alive = self._run_alive(run)
+            if not alive and run.status != "closed":
+                run.status = "closed"
+                run.detail = "Instance exited"
+                run.updated_at = time.time()
+
+            if run_id == main_run_id:
+                mode = "main"
+            else:
+                mode = "headless" if run.headless else "visible"
+
+            rows.append(
+                {
+                    "run_id": run_id,
+                    "mode": mode,
+                    "status": run.status,
+                    "progress_pct": float(run.progress_pct),
+                    "detail": run.detail,
+                    "alive": alive,
+                }
+            )
+
+        return rows
 
 
 # =============================
@@ -669,9 +907,19 @@ class CandidateMetrics:
     track_progress_pct: float
     first_checkpoint_progress_pct: float
     distance_to_first_checkpoint: float
+    checkpoints_cleared: int
+    next_checkpoint_index: int
+    checkpoint_leg_progress_pct: float
+    distance_to_next_checkpoint_pct: float
     finish_frame: int | None
     avg_speed: float
     max_speed: float
+    progress_reward: float
+    speed_reward: float
+    checkpoint_reward: float
+    finish_reward: float
+    stability_reward: float
+    penalty_total: float
     collision_cost: float
     airborne_frames: int
     off_track_frames: int
@@ -786,6 +1034,8 @@ class PythonGATrainer(threading.Thread):
         generation_start = 1
         eval_count = 0
         global_best: GlobalBest | None = None
+        best_fitness_seen = -1e30
+        stagnation_generations = 0
 
         if self.resume_snapshot is not None:
             snap = self.resume_snapshot
@@ -801,6 +1051,8 @@ class PythonGATrainer(threading.Thread):
                 generation_start = min(cfg.generations + 1, max(1, snap.generation_completed + 1))
             eval_count = max(0, int(snap.eval_count))
             global_best = self._global_best_from_snapshot(snap.global_best)
+            if global_best is not None:
+                best_fitness_seen = global_best.metrics.fitness
             self.log_queue.put(
                 "Resuming snapshot: generation_completed="
                 f"{snap.generation_completed}, eval_count={eval_count}, population={len(population)}"
@@ -927,16 +1179,41 @@ class PythonGATrainer(threading.Thread):
                 f"checkpoint={best_gen.max_checkpoint} falls={best_gen.fall_events}"
             )
 
+            if best_gen.fitness > best_fitness_seen + 1e-6:
+                best_fitness_seen = best_gen.fitness
+                stagnation_generations = 0
+            else:
+                stagnation_generations += 1
+
+            mutation_boost = 1.0 + min(2.5, stagnation_generations * 0.18)
+            adaptive_mutation_rate = min(0.6, cfg.mutation_rate * (1.0 + stagnation_generations * 0.08))
+            adaptive_mutation_sigma = min(2.8, cfg.mutation_sigma * mutation_boost)
+            diversity_inject_ratio = 0.0
+            if stagnation_generations >= 8:
+                diversity_inject_ratio = min(0.35, 0.10 + (stagnation_generations - 8) * 0.03)
+
+            if stagnation_generations >= 4 and (stagnation_generations == 4 or stagnation_generations % 3 == 0):
+                self.log_queue.put(
+                    "Stagnation mitigation active: "
+                    f"gens_without_best={stagnation_generations}, "
+                    f"mutation_rate={adaptive_mutation_rate:.3f}, "
+                    f"mutation_sigma={adaptive_mutation_sigma:.3f}, "
+                    f"diversity_injection={diversity_inject_ratio:.2f}"
+                )
+
             next_population: list[list[float]] = []
 
             for elite_idx in range(cfg.elites):
                 next_population.append(list(results[elite_idx][0]))
 
             while len(next_population) < cfg.population:
+                if diversity_inject_ratio > 0.0 and self.rng.random() < diversity_inject_ratio:
+                    next_population.append(self._random_genome())
+                    continue
                 parent_a = self._tournament_select(results, k=3)
                 parent_b = self._tournament_select(results, k=3)
                 child = self._crossover(parent_a, parent_b)
-                self._mutate(child, cfg.mutation_rate, cfg.mutation_sigma)
+                self._mutate(child, adaptive_mutation_rate, adaptive_mutation_sigma)
                 next_population.append(child)
 
             population = next_population
@@ -1081,17 +1358,35 @@ class PythonGATrainer(threading.Thread):
         alignment = alignment_sum / len(genome)
 
         noise = self.rng.gauss(0.0, 1.0)
-        checkpoint = int(max(0, min(120, round(70 * alignment - diff_mse * 4.5 + noise * 1.4))))
+        checkpoint_raw = 126.0 * alignment - diff_mse * 18.0 + noise * 2.8
+        checkpoint = int(max(0, min(120, round(checkpoint_raw))))
         track_progress_pct = max(0.0, min(100.0, (checkpoint / 120.0) * 100.0))
         first_checkpoint_progress_pct = max(0.0, min(100.0, (checkpoint / 12.0) * 100.0))
         distance_to_first_checkpoint = max(0.0, (12.0 - checkpoint) / 12.0)
+
+        checkpoint_span = 12
+        total_checkpoints = 10
+        checkpoints_cleared = int(max(0, min(total_checkpoints, checkpoint // checkpoint_span)))
+        if checkpoints_cleared >= total_checkpoints:
+            next_checkpoint_index = total_checkpoints
+            checkpoint_leg_progress_pct = 100.0
+            distance_to_next_checkpoint_pct = 0.0
+        else:
+            next_checkpoint_index = checkpoints_cleared + 1
+            leg_start = checkpoints_cleared * checkpoint_span
+            leg_end = next_checkpoint_index * checkpoint_span
+            leg_ratio = (checkpoint - leg_start) / max(1.0, float(leg_end - leg_start))
+            checkpoint_leg_progress_pct = max(0.0, min(100.0, leg_ratio * 100.0))
+            distance_to_next_checkpoint_pct = max(0.0, 100.0 - checkpoint_leg_progress_pct)
+
         avg_speed = max(0.0, min(330.0, 210 * alignment - diff_mse * 18 + noise * 5.5))
         max_speed = max(0.0, min(370.0, avg_speed + 20 + self.rng.random() * 35))
 
         collision_cost = max(0.0, diff_mse * 7.5 + abs(noise) * 0.8)
         airborne_frames = max(0, int(diff_mse * 8 + self.rng.random() * 4))
 
-        fall_events = max(0, int(diff_mse * 3.4 + max(0.0, 1.8 - alignment) * 2.2 + self.rng.random() * 1.5))
+        fall_base = diff_mse * 3.8 + max(0.0, 1.0 - alignment) * 4.4 + abs(noise) * 0.08
+        fall_events = max(0, int(fall_base + self.rng.random() * 0.7 - 0.55))
         off_track_frames = max(0, int(diff_mse * 36 + fall_events * 11 + self.rng.random() * 8))
         reset_frames = max(0, int(diff_mse * 6 + self.rng.random() * 3))
 
@@ -1104,31 +1399,40 @@ class PythonGATrainer(threading.Thread):
         hard_fail = bool(min_y < -12.0 or fall_events > 9)
 
         finish_frame: int | None
-        if checkpoint >= 98 and fall_events == 0 and avg_speed > 120:
-            finish_frame = max(60, int(1100 - alignment * 720 + diff_mse * 60 + self.rng.random() * 24))
+        if checkpoint >= 118 and fall_events <= 1 and avg_speed > 145 and not hard_fail:
+            finish_frame = max(55, int(950 - alignment * 640 + diff_mse * 44 + self.rng.random() * 20))
         else:
             finish_frame = None
 
-        fitness = 0.0
-        fitness += checkpoint * 15000
-        fitness += avg_speed * 110
-        fitness += max_speed * 24
+        progress_reward = track_progress_pct * 1400.0
+        checkpoint_reward = checkpoints_cleared * 110000.0 + checkpoint_leg_progress_pct * 850.0
+        speed_reward = avg_speed * 160.0 + max_speed * 38.0
+        stability_reward = max(0.0, (1.0 - min(1.0, collision_cost / 18.0))) * 12000.0
+        stability_reward += max(0.0, 4200.0 - airborne_frames * 90.0)
+        finish_reward = 0.0
 
-        fitness -= collision_cost * 7.5
-        fitness -= airborne_frames * 1.2
-        fitness -= off_track_frames * cfg.fall_frame_penalty
-        fitness -= fall_events * cfg.fall_event_penalty
-        fitness -= reset_frames * cfg.reset_frame_penalty
-        fitness -= stall_frames * cfg.stall_frame_penalty
+        penalty_total = 0.0
+        penalty_total += collision_cost * 8.0
+        penalty_total += airborne_frames * 2.0
+        penalty_total += off_track_frames * cfg.fall_frame_penalty
+        penalty_total += fall_events * cfg.fall_event_penalty
+        penalty_total += reset_frames * cfg.reset_frame_penalty
+        penalty_total += stall_frames * cfg.stall_frame_penalty
+        penalty_total += distance_to_next_checkpoint_pct * 180.0
 
         if finish_frame is not None:
-            fitness += 350000
-            fitness -= finish_frame * 70
+            finish_reward += 1_100_000.0
+            finish_reward += max(0.0, 2200.0 - float(finish_frame))
+            finish_reward -= finish_frame * 180.0
+            if fall_events == 0 and reset_frames == 0:
+                finish_reward += 140_000.0
 
         if min_y < -5.2:
-            fitness -= (-5.2 - min_y) * cfg.fall_depth_penalty
+            penalty_total += (-5.2 - min_y) * cfg.fall_depth_penalty
         if hard_fail:
-            fitness -= cfg.hard_fail_penalty
+            penalty_total += cfg.hard_fail_penalty
+
+        fitness = progress_reward + checkpoint_reward + speed_reward + stability_reward + finish_reward - penalty_total
 
         return CandidateMetrics(
             fitness=fitness,
@@ -1136,9 +1440,19 @@ class PythonGATrainer(threading.Thread):
             track_progress_pct=track_progress_pct,
             first_checkpoint_progress_pct=first_checkpoint_progress_pct,
             distance_to_first_checkpoint=distance_to_first_checkpoint,
+            checkpoints_cleared=checkpoints_cleared,
+            next_checkpoint_index=next_checkpoint_index,
+            checkpoint_leg_progress_pct=checkpoint_leg_progress_pct,
+            distance_to_next_checkpoint_pct=distance_to_next_checkpoint_pct,
             finish_frame=finish_frame,
             avg_speed=avg_speed,
             max_speed=max_speed,
+            progress_reward=progress_reward,
+            speed_reward=speed_reward,
+            checkpoint_reward=checkpoint_reward,
+            finish_reward=finish_reward,
+            stability_reward=stability_reward,
+            penalty_total=penalty_total,
             collision_cost=collision_cost,
             airborne_frames=airborne_frames,
             off_track_frames=off_track_frames,
@@ -1174,16 +1488,38 @@ class PythonGATrainer(threading.Thread):
 
         finish_value = raw.get("finish_frame")
         finish_frame = None if finish_value is None else n_int("finish_frame", 0)
+        max_checkpoint = max(0, n_int("max_checkpoint", 0))
+        derived_cleared = max(0, min(10, max_checkpoint // 12))
+        if derived_cleared >= 10:
+            derived_next_idx = 10
+            derived_leg_progress = 100.0
+            derived_next_dist = 0.0
+        else:
+            derived_next_idx = derived_cleared + 1
+            leg_start = derived_cleared * 12
+            leg_end = derived_next_idx * 12
+            derived_leg_progress = max(0.0, min(100.0, ((max_checkpoint - leg_start) / max(1.0, leg_end - leg_start)) * 100.0))
+            derived_next_dist = max(0.0, 100.0 - derived_leg_progress)
 
         metrics = CandidateMetrics(
             fitness=n_float("fitness", -1e15),
-            max_checkpoint=max(0, n_int("max_checkpoint", 0)),
+            max_checkpoint=max_checkpoint,
             track_progress_pct=max(0.0, min(100.0, n_float("track_progress_pct", 0.0))),
             first_checkpoint_progress_pct=max(0.0, min(100.0, n_float("first_checkpoint_progress_pct", 0.0))),
             distance_to_first_checkpoint=max(0.0, n_float("distance_to_first_checkpoint", 0.0)),
+            checkpoints_cleared=max(0, n_int("checkpoints_cleared", derived_cleared)),
+            next_checkpoint_index=max(1, n_int("next_checkpoint_index", derived_next_idx)),
+            checkpoint_leg_progress_pct=max(0.0, min(100.0, n_float("checkpoint_leg_progress_pct", derived_leg_progress))),
+            distance_to_next_checkpoint_pct=max(0.0, min(100.0, n_float("distance_to_next_checkpoint_pct", derived_next_dist))),
             finish_frame=finish_frame,
             avg_speed=max(0.0, n_float("avg_speed", 0.0)),
             max_speed=max(0.0, n_float("max_speed", 0.0)),
+            progress_reward=n_float("progress_reward", 0.0),
+            speed_reward=n_float("speed_reward", 0.0),
+            checkpoint_reward=n_float("checkpoint_reward", 0.0),
+            finish_reward=n_float("finish_reward", 0.0),
+            stability_reward=n_float("stability_reward", 0.0),
+            penalty_total=max(0.0, n_float("penalty_total", 0.0)),
             collision_cost=max(0.0, n_float("collision_cost", 0.0)),
             airborne_frames=max(0, n_int("airborne_frames", 0)),
             off_track_frames=max(0, n_int("off_track_frames", 0)),
@@ -1206,9 +1542,19 @@ class PythonGATrainer(threading.Thread):
             "track_progress_pct": round(m.track_progress_pct, 4),
             "first_checkpoint_progress_pct": round(m.first_checkpoint_progress_pct, 4),
             "distance_to_first_checkpoint": round(m.distance_to_first_checkpoint, 6),
+            "checkpoints_cleared": m.checkpoints_cleared,
+            "next_checkpoint_index": m.next_checkpoint_index,
+            "checkpoint_leg_progress_pct": round(m.checkpoint_leg_progress_pct, 4),
+            "distance_to_next_checkpoint_pct": round(m.distance_to_next_checkpoint_pct, 4),
             "finish_frame": m.finish_frame,
             "avg_speed": round(m.avg_speed, 4),
             "max_speed": round(m.max_speed, 4),
+            "progress_reward": round(m.progress_reward, 4),
+            "speed_reward": round(m.speed_reward, 4),
+            "checkpoint_reward": round(m.checkpoint_reward, 4),
+            "finish_reward": round(m.finish_reward, 4),
+            "stability_reward": round(m.stability_reward, 4),
+            "penalty_total": round(m.penalty_total, 4),
             "collision_cost": round(m.collision_cost, 4),
             "airborne_frames": m.airborne_frames,
             "off_track_frames": m.off_track_frames,
@@ -1248,7 +1594,9 @@ class ProgressStore:
     def __init__(self, root_dir: str) -> None:
         self.root_dir = root_dir
         self.base_dir = os.path.join(root_dir, "progress")
+        self.autosave_base_dir = os.path.join(root_dir, "autosaves")
         os.makedirs(self.base_dir, exist_ok=True)
+        os.makedirs(self.autosave_base_dir, exist_ok=True)
 
     @staticmethod
     def sanitize_track(track: str | None) -> str:
@@ -1267,6 +1615,12 @@ class ProgressStore:
     def ensure_track_dir(self, track: str | None) -> tuple[str, str]:
         safe_track = self.sanitize_track(track)
         track_dir = os.path.join(self.base_dir, safe_track)
+        os.makedirs(track_dir, exist_ok=True)
+        return safe_track, track_dir
+
+    def ensure_autosave_track_dir(self, track: str | None) -> tuple[str, str]:
+        safe_track = self.sanitize_track(track)
+        track_dir = os.path.join(self.autosave_base_dir, safe_track)
         os.makedirs(track_dir, exist_ok=True)
         return safe_track, track_dir
 
@@ -1342,6 +1696,55 @@ class ProgressStore:
             "label": safe_label,
         }
 
+    def save_autosave(
+        self,
+        track: str | None,
+        payload: dict[str, object],
+        *,
+        max_count: int = 20,
+    ) -> dict[str, object]:
+        safe_track, track_dir = self.ensure_autosave_track_dir(track)
+
+        now = datetime.datetime.now(datetime.timezone.utc)
+        stamp = now.strftime("%Y%m%d_%H%M%S")
+        filename = f"{stamp}_autosave.json"
+        path = os.path.join(track_dir, filename)
+
+        suffix = 1
+        while os.path.exists(path):
+            filename = f"{stamp}_autosave_{suffix}.json"
+            path = os.path.join(track_dir, filename)
+            suffix += 1
+
+        envelope = {
+            "version": 1,
+            "label": "autosave",
+            "saved_at": now.isoformat(),
+            "track": safe_track,
+            "autosave": True,
+            **payload,
+        }
+
+        with open(path, "w", encoding="utf-8") as handle:
+            json.dump(envelope, handle, indent=2, sort_keys=True)
+            handle.write("\n")
+
+        keep = max(1, int(max_count))
+        names = sorted([name for name in os.listdir(track_dir) if name.endswith(".json")], reverse=True)
+        for stale in names[keep:]:
+            stale_path = os.path.join(track_dir, stale)
+            try:
+                os.remove(stale_path)
+            except Exception:
+                pass
+
+        return {
+            "track": safe_track,
+            "name": filename,
+            "path": path,
+            "saved_at": envelope["saved_at"],
+        }
+
     def load(self, track: str | None, name: str) -> tuple[str, dict[str, object]]:
         safe_track, track_dir = self.ensure_track_dir(track)
         base = os.path.basename(name)
@@ -1405,17 +1808,21 @@ class ControlCenterGUI:
         self._bind_events()
 
         self._refresh_snapshot_list()
+        self._refresh_instance_progress_panel()
         self._tick_poll_events()
+        self.root.after(5 * 60 * 1000, self._tick_autosave)
 
     def _build_state(self) -> None:
         self.track_var = tk.StringVar(value="summer1")
         self.instances_var = tk.IntVar(value=4)
         self.browser_var = tk.StringVar(value="auto")
         self.auto_start_map_var = tk.BooleanVar(value=True)
+        self.headless_workers_var = tk.BooleanVar(value=True)
 
         self.server_var = tk.StringVar(value="Server: stopped")
         self.base_url_var = tk.StringVar(value="Base URL: -")
-        self.instances_live_var = tk.StringVar(value="Run windows alive: 0")
+        self.instances_live_var = tk.StringVar(value="Run instances alive: 0")
+        self.instance_progress_summary_var = tk.StringVar(value="No instances launched yet.")
 
         self.ga_population_var = tk.IntVar(value=36)
         self.ga_generations_var = tk.IntVar(value=40)
@@ -1440,15 +1847,27 @@ class ControlCenterGUI:
         self.best_finish_var = tk.StringVar(value="-")
         self.best_finish_time_var = tk.StringVar(value="-")
         self.eta_var = tk.StringVar(value="-")
+        self.race_completion_eta_var = tk.StringVar(value="-")
         self.evals_min_var = tk.StringVar(value="0.00")
         self.track_progress_var = tk.StringVar(value="-")
+        self.next_checkpoint_var = tk.StringVar(value="-")
+        self.completed_checkpoints_var = tk.StringVar(value="-")
         self.first_cp_progress_var = tk.StringVar(value="-")
         self.first_cp_distance_var = tk.StringVar(value="-")
         self.first_cp_reached_var = tk.StringVar(value="-")
+        self.progress_summary_var = tk.StringVar(value="Waiting for training data.")
+        self.track_progress_bar_var = tk.DoubleVar(value=0.0)
+        self.leg_progress_bar_var = tk.DoubleVar(value=0.0)
+        self.completion_confidence_bar_var = tk.DoubleVar(value=0.0)
         self.avg_speed_var = tk.StringVar(value="-")
         self.falls_var = tk.StringVar(value="-")
         self.min_y_var = tk.StringVar(value="-")
         self.trainer_state_var = tk.StringVar(value="Trainer: idle")
+
+        self.autosave_enabled_var = tk.BooleanVar(value=True)
+        self.autosave_status_var = tk.StringVar(value="Autosave: pending")
+        self.autosave_last_var = tk.StringVar(value="-")
+        self.autosave_max_count_var = tk.IntVar(value=20)
 
         self.save_label_var = tk.StringVar(value="summer1_session")
 
@@ -1538,6 +1957,11 @@ class ControlCenterGUI:
             text="Auto-start selected track (Play -> track -> Play) using Selenium",
             variable=self.auto_start_map_var,
         ).pack(anchor=tk.W, pady=(10, 0))
+        ttk.Checkbutton(
+            left,
+            text="Run worker windows headless (keep run1 as visible main window)",
+            variable=self.headless_workers_var,
+        ).pack(anchor=tk.W, pady=(6, 0))
 
         buttons = ttk.Frame(left)
         buttons.pack(fill=tk.X, pady=(12, 0))
@@ -1552,7 +1976,8 @@ class ControlCenterGUI:
             left,
             text=(
                 "Each run is launched as an individual browser window with its own temporary profile. "
-                "Track defaults to summer1. Auto-start requires Selenium + Chromium/Edge."
+                "Track defaults to summer1. Auto-start requires Selenium + Chromium/Edge. "
+                "Recommended mode keeps run1 visible and runs all worker instances headless."
             ),
         )
         note.pack(anchor=tk.W, pady=(10, 0))
@@ -1568,6 +1993,35 @@ class ControlCenterGUI:
             "6) Use Progress tab to save/load everything between runs"
         )
         ttk.Label(quick, text=quick_text, justify=tk.LEFT).pack(anchor=tk.W)
+
+        progress_box = ttk.LabelFrame(
+            self.tab_launch,
+            text="Instance Progress (Main + Headless Workers)",
+            padding=10,
+        )
+        progress_box.pack(fill=tk.BOTH, expand=True, pady=(10, 0))
+
+        tree_wrap = ttk.Frame(progress_box)
+        tree_wrap.pack(fill=tk.BOTH, expand=True)
+        columns = ("run", "mode", "status", "progress", "detail")
+        self.instance_progress_tree = ttk.Treeview(tree_wrap, columns=columns, show="headings", height=8)
+        self.instance_progress_tree.heading("run", text="Run")
+        self.instance_progress_tree.heading("mode", text="Mode")
+        self.instance_progress_tree.heading("status", text="Status")
+        self.instance_progress_tree.heading("progress", text="Progress")
+        self.instance_progress_tree.heading("detail", text="Detail")
+        self.instance_progress_tree.column("run", width=80, anchor="w")
+        self.instance_progress_tree.column("mode", width=110, anchor="w")
+        self.instance_progress_tree.column("status", width=110, anchor="w")
+        self.instance_progress_tree.column("progress", width=100, anchor="e")
+        self.instance_progress_tree.column("detail", width=680, anchor="w")
+        self.instance_progress_tree.pack(side=tk.LEFT, fill=tk.BOTH, expand=True)
+
+        tree_scroll = ttk.Scrollbar(tree_wrap, orient="vertical", command=self.instance_progress_tree.yview)
+        tree_scroll.pack(side=tk.RIGHT, fill=tk.Y)
+        self.instance_progress_tree.configure(yscrollcommand=tree_scroll.set)
+
+        ttk.Label(progress_box, textvariable=self.instance_progress_summary_var).pack(anchor=tk.W, pady=(8, 0))
 
     def _build_train_tab(self) -> None:
         config = ttk.LabelFrame(self.tab_train, text="Python GA Configuration", padding=10)
@@ -1607,6 +2061,14 @@ class ControlCenterGUI:
             text="Endless generations mode (runs until Stop is pressed)",
             variable=self.ga_endless_mode_var,
         ).pack(anchor=tk.W, pady=(10, 0))
+        ttk.Label(
+            config,
+            text=(
+                "Fitness combines checkpoint progress + checkpoint clears + speed + stability rewards, "
+                "with strong penalties for falls/off-track/reset/stall/depth/hard-fail and large finish bonuses."
+            ),
+            wraplength=1000,
+        ).pack(anchor=tk.W, pady=(6, 0))
 
         buttons = ttk.Frame(config)
         buttons.pack(fill=tk.X, pady=(12, 0))
@@ -1616,13 +2078,49 @@ class ControlCenterGUI:
         self.stop_train_btn.pack(side=tk.LEFT, padx=(8, 0))
         ttk.Button(
             buttons,
+            text="Apply Recommended Settings",
+            command=self.apply_recommended_settings,
+        ).pack(side=tk.LEFT, padx=(8, 0))
+        ttk.Button(
+            buttons,
             text="Pause + Show Best",
             command=self.pause_and_show_best,
         ).pack(side=tk.LEFT, padx=(8, 0))
         ttk.Button(buttons, text="Reset History", command=self.reset_history).pack(side=tk.LEFT, padx=(8, 0))
 
-        stats = ttk.LabelFrame(self.tab_train, text="Live Stats", padding=10)
-        stats.pack(fill=tk.X, pady=(10, 0))
+        stats_box = ttk.LabelFrame(self.tab_train, text="Live Stats", padding=6)
+        stats_box.pack(fill=tk.X, pady=(10, 0))
+
+        stats_canvas = tk.Canvas(stats_box, height=220, highlightthickness=0, borderwidth=0)
+        stats_scroll = ttk.Scrollbar(stats_box, orient="vertical", command=stats_canvas.yview)
+        stats_canvas.configure(yscrollcommand=stats_scroll.set)
+        stats_canvas.pack(side=tk.LEFT, fill=tk.BOTH, expand=True)
+        stats_scroll.pack(side=tk.RIGHT, fill=tk.Y)
+
+        stats = ttk.Frame(stats_canvas, padding=6)
+        stats_window = stats_canvas.create_window((0, 0), window=stats, anchor="nw")
+
+        def _sync_stats_canvas(_event=None) -> None:
+            stats_canvas.configure(scrollregion=stats_canvas.bbox("all"))
+            stats_canvas.itemconfigure(stats_window, width=stats_canvas.winfo_width())
+
+        stats.bind("<Configure>", _sync_stats_canvas)
+        stats_canvas.bind("<Configure>", _sync_stats_canvas)
+
+        def _on_stats_wheel(event) -> None:
+            try:
+                if getattr(event, "delta", 0):
+                    stats_canvas.yview_scroll(int(-event.delta / 120), "units")
+                elif getattr(event, "num", None) == 4:
+                    stats_canvas.yview_scroll(-1, "units")
+                elif getattr(event, "num", None) == 5:
+                    stats_canvas.yview_scroll(1, "units")
+            except Exception:
+                pass
+
+        stats_canvas.bind("<MouseWheel>", _on_stats_wheel)
+        stats_canvas.bind("<Button-4>", _on_stats_wheel)
+        stats_canvas.bind("<Button-5>", _on_stats_wheel)
 
         def kv_row(container: ttk.Widget, key: str, var: tk.Variable, row_idx: int) -> None:
             ttk.Label(container, text=key).grid(row=row_idx, column=0, sticky="w")
@@ -1636,20 +2134,49 @@ class ControlCenterGUI:
         kv_row(stats, "Generation", self.gen_var, 0)
         kv_row(stats, "Candidate", self.candidate_var, 1)
         kv_row(stats, "ETA to Completion", self.eta_var, 2)
-        kv_row(stats, "Evals / Min", self.evals_min_var, 3)
-        kv_row(stats, "Best Fitness", self.best_fitness_var, 4)
-        kv_row(stats, "Best Checkpoint", self.best_checkpoint_var, 5)
-        kv_row(stats, "Best Finish Frame", self.best_finish_var, 6)
-        kv_row(stats, "Best Finish Time (s)", self.best_finish_time_var, 7)
-        kv_row(stats, "Current Track Progress", self.track_progress_var, 8)
-        kv_row(stats, "Current 1st CP Progress", self.first_cp_progress_var, 9)
-        kv_row(stats, "Dist to 1st CP (%)", self.first_cp_distance_var, 10)
-        kv_row(stats, "1st CP Reached", self.first_cp_reached_var, 11)
-        kv_row(stats, "Current Avg Speed", self.avg_speed_var, 12)
-        kv_row(stats, "Current Fall Events", self.falls_var, 13)
-        kv_row(stats, "Current Min Y", self.min_y_var, 14)
+        kv_row(stats, "ETA to First Race Completion", self.race_completion_eta_var, 3)
+        kv_row(stats, "Evals / Min", self.evals_min_var, 4)
+        kv_row(stats, "Best Fitness", self.best_fitness_var, 5)
+        kv_row(stats, "Best Checkpoint", self.best_checkpoint_var, 6)
+        kv_row(stats, "Best Finish Frame", self.best_finish_var, 7)
+        kv_row(stats, "Best Finish Time (s)", self.best_finish_time_var, 8)
+        kv_row(stats, "Current Track Progress", self.track_progress_var, 9)
+        kv_row(stats, "Next Checkpoint", self.next_checkpoint_var, 10)
+        kv_row(stats, "Cleared Checkpoints", self.completed_checkpoints_var, 11)
+        kv_row(stats, "Current Leg Progress", self.first_cp_progress_var, 12)
+        kv_row(stats, "Dist to Next CP (%)", self.first_cp_distance_var, 13)
+        kv_row(stats, "Leg Complete", self.first_cp_reached_var, 14)
+        kv_row(stats, "Current Avg Speed", self.avg_speed_var, 15)
+        kv_row(stats, "Current Fall Events", self.falls_var, 16)
+        kv_row(stats, "Current Min Y", self.min_y_var, 17)
 
         stats.grid_columnconfigure(0, weight=1)
+
+        progress_view = ttk.LabelFrame(self.tab_train, text="Progress View (Beyond Graphs)", padding=10)
+        progress_view.pack(fill=tk.X, pady=(10, 0))
+
+        def add_bar(row_idx: int, label: str, var: tk.DoubleVar) -> None:
+            ttk.Label(progress_view, text=label).grid(row=row_idx, column=0, sticky="w")
+            ttk.Progressbar(
+                progress_view,
+                orient="horizontal",
+                mode="determinate",
+                maximum=100.0,
+                variable=var,
+                length=440,
+            ).grid(row=row_idx, column=1, sticky="we", padx=(12, 0))
+
+        add_bar(0, "Race Progress", self.track_progress_bar_var)
+        add_bar(1, "Current Checkpoint Leg Progress", self.leg_progress_bar_var)
+        add_bar(2, "Completion Confidence", self.completion_confidence_bar_var)
+        ttk.Label(progress_view, textvariable=self.progress_summary_var, wraplength=900).grid(
+            row=3,
+            column=0,
+            columnspan=2,
+            sticky="w",
+            pady=(8, 0),
+        )
+        progress_view.grid_columnconfigure(1, weight=1)
 
         best_box = ttk.LabelFrame(self.tab_train, text="Best Genome", padding=8)
         best_box.pack(fill=tk.BOTH, expand=True, pady=(10, 0))
@@ -1709,6 +2236,35 @@ class ControlCenterGUI:
         )
         ttk.Button(buttons, text="Refresh", command=self._refresh_snapshot_list).pack(side=tk.LEFT, padx=(8, 0))
 
+        autosave = ttk.LabelFrame(top, text="Autosave", padding=8)
+        autosave.pack(fill=tk.X, pady=(10, 0))
+        ttk.Checkbutton(
+            autosave,
+            text="Enable autosave every 5 minutes",
+            variable=self.autosave_enabled_var,
+        ).grid(row=0, column=0, sticky="w")
+        ttk.Label(autosave, text="Max autosaves per track").grid(row=0, column=1, sticky="w", padx=(12, 0))
+        ttk.Spinbox(autosave, from_=1, to=200, textvariable=self.autosave_max_count_var, width=8).grid(
+            row=0,
+            column=2,
+            sticky="w",
+            padx=(6, 0),
+        )
+        ttk.Label(autosave, textvariable=self.autosave_status_var, font=("Menlo", 10, "bold")).grid(
+            row=1,
+            column=0,
+            sticky="w",
+            pady=(6, 0),
+        )
+        ttk.Label(autosave, text="Last autosave").grid(row=1, column=1, sticky="w", padx=(12, 0), pady=(6, 0))
+        ttk.Label(autosave, textvariable=self.autosave_last_var, font=("Menlo", 10, "bold")).grid(
+            row=1,
+            column=2,
+            sticky="w",
+            padx=(6, 0),
+            pady=(6, 0),
+        )
+
         list_frame = ttk.Frame(top)
         list_frame.pack(fill=tk.BOTH, expand=True, pady=(10, 0))
 
@@ -1723,7 +2279,8 @@ class ControlCenterGUI:
             top,
             text=(
                 "Saved payload includes launch settings, GA config, full trainer snapshot, "
-                "graph histories, and current best metrics."
+                "graph histories, and current best metrics. Autosaves write to autosaves/<track>/ "
+                "every 5 minutes and keep only the newest N files."
             ),
         )
         note.pack(anchor=tk.W, pady=(10, 0))
@@ -1775,6 +2332,10 @@ class ControlCenterGUI:
             return
 
         track, runs, browser = launch
+        self.log(
+            f"Launching {runs} run instance(s) on {track} "
+            f"({'main+headless workers' if self.headless_workers_var.get() else 'all visible'})."
+        )
         base = self.server.start()
         self.server_var.set("Server: running")
         self.base_url_var.set(f"Base URL: {base}")
@@ -1785,17 +2346,20 @@ class ControlCenterGUI:
             track=track,
             run_count=runs,
             auto_start_track=bool(self.auto_start_map_var.get()),
+            headless_workers=bool(self.headless_workers_var.get()),
         )
-        self.instances_live_var.set(f"Run windows alive: {self.browser.running_count()}")
-        self.log(f"Launched {len(launched)} individual run windows for track={track}")
+        self.instances_live_var.set(f"Run instances alive: {self.browser.running_count()}")
+        self.log(f"Launched {len(launched)} run instances for track={track}")
+        self._refresh_instance_progress_panel()
 
     def relaunch_windows(self) -> None:
         self.launch_windows()
 
     def close_windows(self) -> None:
         self.browser.stop_all()
-        self.instances_live_var.set("Run windows alive: 0")
-        self.log("Closed all run windows")
+        self.instances_live_var.set("Run instances alive: 0")
+        self.log("Closed all run instances")
+        self._refresh_instance_progress_panel()
 
     # ---------- trainer ----------
 
@@ -1838,6 +2402,40 @@ class ControlCenterGUI:
         self.ga_hard_fail_penalty_var.set(cfg.hard_fail_penalty)
         return cfg
 
+    def apply_recommended_settings(self) -> None:
+        cores = max(2, int(os.cpu_count() or 8))
+        windows = max(1, min(12, cores // 2))
+        population = max(24, min(192, windows * 14))
+        elites = max(2, min(16, population // 16))
+
+        self.instances_var.set(windows)
+        self.browser_var.set("auto")
+        self.auto_start_map_var.set(True)
+        self.headless_workers_var.set(windows > 1)
+
+        self.ga_population_var.set(population)
+        self.ga_generations_var.set(200)
+        self.ga_endless_mode_var.set(True)
+        self.ga_eval_seconds_var.set(8.0)
+        self.ga_time_scale_var.set(7.5)
+        self.ga_mutation_rate_var.set(0.09)
+        self.ga_mutation_sigma_var.set(0.26)
+        self.ga_elites_var.set(elites)
+
+        # Strong anti-fall profile for safer policy search.
+        self.ga_fall_event_penalty_var.set(92_000.0)
+        self.ga_fall_frame_penalty_var.set(7_000.0)
+        self.ga_fall_depth_penalty_var.set(22_000.0)
+        self.ga_reset_penalty_var.set(1_650.0)
+        self.ga_stall_penalty_var.set(36.0)
+        self.ga_hard_fail_penalty_var.set(950_000.0)
+
+        self.log(
+            "Applied CPU-based recommendations: "
+            f"windows={windows} (run1 visible + workers headless), population={population}, elites={elites}, "
+            "endless mode=on."
+        )
+
     def start_training(self) -> None:
         if self.trainer_thread is not None and self.trainer_thread.is_alive():
             self.log("Trainer is already running")
@@ -1876,7 +2474,7 @@ class ControlCenterGUI:
         self.log("Stop requested for trainer")
 
     def _ensure_at_least_one_run_window(self) -> bool:
-        if self.browser.running_count() > 0 and self.browser.runs:
+        if self.browser.running_count() > 0 and self.browser.runs and self.browser.has_visible_run():
             return True
 
         launch = self._collect_launch()
@@ -1888,18 +2486,23 @@ class ControlCenterGUI:
         self.server_var.set("Server: running")
         self.base_url_var.set(f"Base URL: {base}")
 
+        if self.browser.running_count() > 0 and self.browser.runs and not self.browser.has_visible_run():
+            self.log("All active instances are headless. Relaunching one visible main window for playback.")
+
         launched = self.browser.launch_runs(
             base_url=base,
             browser_choice=browser,
             track=track,
             run_count=1,
             auto_start_track=bool(self.auto_start_map_var.get()),
+            headless_workers=False,
         )
-        self.instances_live_var.set(f"Run windows alive: {self.browser.running_count()}")
+        self.instances_live_var.set(f"Run instances alive: {self.browser.running_count()}")
         if not launched:
             self.log("Could not launch a main run window.")
             return False
         self.log("Launched one main run window.")
+        self._refresh_instance_progress_panel()
         return True
 
     def pause_and_show_best(self) -> None:
@@ -1913,7 +2516,7 @@ class ControlCenterGUI:
         if not self._ensure_at_least_one_run_window():
             return
 
-        run_id = self.browser.pick_main_run_id()
+        run_id = self.browser.pick_focus_run_id()
         if run_id is None:
             self.log("No run window available to show.")
             return
@@ -1923,6 +2526,12 @@ class ControlCenterGUI:
         if ok:
             self.log(f"Showing main browser window: {run_id} (track={track}).")
         else:
+            fallback = self.browser.pick_main_run_id()
+            if fallback is not None and fallback != run_id:
+                ok2 = self.browser.focus_and_prepare_run(run_id=fallback, track=track, show_instructions=True)
+                if ok2:
+                    self.log(f"Showing fallback browser window: {fallback} (track={track}).")
+                    return
             self.log(f"Could not focus/prepare {run_id} automatically.")
 
     def reset_history(self) -> None:
@@ -1946,11 +2555,18 @@ class ControlCenterGUI:
         self.best_finish_var.set("-")
         self.best_finish_time_var.set("-")
         self.eta_var.set("-")
+        self.race_completion_eta_var.set("-")
         self.evals_min_var.set("0.00")
         self.track_progress_var.set("-")
+        self.next_checkpoint_var.set("-")
+        self.completed_checkpoints_var.set("-")
         self.first_cp_progress_var.set("-")
         self.first_cp_distance_var.set("-")
         self.first_cp_reached_var.set("-")
+        self.progress_summary_var.set("Waiting for training data.")
+        self.track_progress_bar_var.set(0.0)
+        self.leg_progress_bar_var.set(0.0)
+        self.completion_confidence_bar_var.set(0.0)
         self.avg_speed_var.set("-")
         self.falls_var.set("-")
         self.min_y_var.set("-")
@@ -1961,24 +2577,68 @@ class ControlCenterGUI:
         self.log("Reset in-memory training history")
 
     @staticmethod
+    def _format_duration(seconds: float | None) -> str:
+        if seconds is None:
+            return "-"
+        total = max(0, int(round(seconds)))
+        hours = total // 3600
+        minutes = (total % 3600) // 60
+        secs = total % 60
+        if hours > 0:
+            return f"{hours}h {minutes}m {secs}s"
+        if minutes > 0:
+            return f"{minutes}m {secs}s"
+        return f"{secs}s"
+
+    @staticmethod
     def _format_eta(*, eta_seconds: float | None, remaining_evals: int | None, endless_mode: bool) -> str:
         if endless_mode:
             return "Endless mode"
-        if eta_seconds is None:
+        base = ControlCenterGUI._format_duration(eta_seconds)
+        if base == "-":
             return "-"
-        seconds = max(0, int(round(eta_seconds)))
-        hours = seconds // 3600
-        minutes = (seconds % 3600) // 60
-        secs = seconds % 60
-        if hours > 0:
-            base = f"{hours}h {minutes}m {secs}s"
-        elif minutes > 0:
-            base = f"{minutes}m {secs}s"
-        else:
-            base = f"{secs}s"
         if remaining_evals is not None:
             return f"{base} ({remaining_evals} evals left)"
         return base
+
+    def _predict_race_completion_eta_seconds(self, update: TrainerUpdate) -> float | None:
+        if self.global_best is not None and self.global_best.metrics.finish_frame is not None:
+            return 0.0
+        if update.evals_per_min <= 0.001:
+            return None
+
+        points = self.history.get("checkpoint", [])
+        if len(points) < 10:
+            return None
+
+        recent = points[-120:]
+        n = len(recent)
+        sx = sum(float(x) for x, _ in recent)
+        sy = sum(float(y) for _, y in recent)
+        sxx = sum(float(x) * float(x) for x, _ in recent)
+        sxy = sum(float(x) * float(y) for x, y in recent)
+        denom = n * sxx - sx * sx
+        if abs(denom) < 1e-9:
+            return None
+
+        slope = (n * sxy - sx * sy) / denom
+        if slope <= 0.001:
+            return None
+
+        current_cp = float(recent[-1][1])
+        target_cp = 118.0
+        remaining_cp = max(0.0, target_cp - current_cp)
+        if remaining_cp <= 0.0:
+            return 0.0
+
+        evals_needed = remaining_cp / slope
+        eta_s = (evals_needed / update.evals_per_min) * 60.0
+
+        metrics = update.latest_metrics or (update.best.metrics if update.best is not None else None)
+        if metrics is not None:
+            risk_scale = 1.0 + min(0.9, metrics.fall_events * 0.08 + max(0.0, -metrics.min_y - 2.0) * 0.05)
+            eta_s *= risk_scale
+        return eta_s
 
     def _consume_update(self, update: TrainerUpdate) -> None:
         if update.latest_metrics is not None:
@@ -2002,9 +2662,19 @@ class ControlCenterGUI:
                 "track_progress_pct": round(update.best.metrics.track_progress_pct, 4),
                 "first_checkpoint_progress_pct": round(update.best.metrics.first_checkpoint_progress_pct, 4),
                 "distance_to_first_checkpoint": round(update.best.metrics.distance_to_first_checkpoint, 6),
+                "checkpoints_cleared": update.best.metrics.checkpoints_cleared,
+                "next_checkpoint_index": update.best.metrics.next_checkpoint_index,
+                "checkpoint_leg_progress_pct": round(update.best.metrics.checkpoint_leg_progress_pct, 4),
+                "distance_to_next_checkpoint_pct": round(update.best.metrics.distance_to_next_checkpoint_pct, 4),
                 "finish_frame": update.best.metrics.finish_frame,
                 "avg_speed": round(update.best.metrics.avg_speed, 4),
                 "max_speed": round(update.best.metrics.max_speed, 4),
+                "progress_reward": round(update.best.metrics.progress_reward, 4),
+                "checkpoint_reward": round(update.best.metrics.checkpoint_reward, 4),
+                "speed_reward": round(update.best.metrics.speed_reward, 4),
+                "finish_reward": round(update.best.metrics.finish_reward, 4),
+                "stability_reward": round(update.best.metrics.stability_reward, 4),
+                "penalty_total": round(update.best.metrics.penalty_total, 4),
                 "collision_cost": round(update.best.metrics.collision_cost, 4),
                 "airborne_frames": update.best.metrics.airborne_frames,
                 "off_track_frames": update.best.metrics.off_track_frames,
@@ -2023,9 +2693,29 @@ class ControlCenterGUI:
             self.falls_var.set(str(m.fall_events))
             self.min_y_var.set(f"{m.min_y:.2f}")
             self.track_progress_var.set(f"{m.track_progress_pct:.1f}%")
-            self.first_cp_progress_var.set(f"{m.first_checkpoint_progress_pct:.1f}%")
-            self.first_cp_distance_var.set(f"{m.distance_to_first_checkpoint * 100.0:.1f}%")
-            self.first_cp_reached_var.set("Yes" if m.first_checkpoint_progress_pct >= 100.0 else "No")
+            self.next_checkpoint_var.set(str(m.next_checkpoint_index))
+            self.completed_checkpoints_var.set(str(m.checkpoints_cleared))
+            self.first_cp_progress_var.set(f"{m.checkpoint_leg_progress_pct:.1f}%")
+            self.first_cp_distance_var.set(f"{m.distance_to_next_checkpoint_pct:.1f}%")
+            self.first_cp_reached_var.set("Yes" if m.distance_to_next_checkpoint_pct <= 0.001 else "No")
+            self.track_progress_bar_var.set(max(0.0, min(100.0, m.track_progress_pct)))
+            self.leg_progress_bar_var.set(max(0.0, min(100.0, m.checkpoint_leg_progress_pct)))
+
+            completion_confidence = (
+                m.track_progress_pct * 0.62
+                + m.checkpoint_leg_progress_pct * 0.24
+                + min(20.0, m.avg_speed / 9.5)
+                - m.fall_events * 2.8
+                - max(0.0, -m.min_y - 1.8) * 2.2
+            )
+            completion_confidence = max(0.0, min(100.0, completion_confidence))
+            self.completion_confidence_bar_var.set(completion_confidence)
+
+            self.progress_summary_var.set(
+                f"CP {m.max_checkpoint}/120 | cleared {m.checkpoints_cleared}/10 | "
+                f"next CP {m.next_checkpoint_index} in {m.distance_to_next_checkpoint_pct:.1f}% | "
+                f"speed {m.avg_speed:.1f} | falls {m.fall_events}"
+            )
 
         self.gen_var.set(f"{update.generation} / {'∞' if update.endless_mode else update.generations}")
         if update.candidate > 0:
@@ -2061,6 +2751,14 @@ class ControlCenterGUI:
                 update.latest_metrics.finish_frame / 60.0,
                 index=update.generation,
             )
+
+        race_eta_seconds = self._predict_race_completion_eta_seconds(update)
+        if self.global_best is not None and self.global_best.metrics.finish_frame is not None:
+            self.race_completion_eta_var.set("Complete (already solved)")
+        elif race_eta_seconds is None:
+            self.race_completion_eta_var.set("Insufficient trend data")
+        else:
+            self.race_completion_eta_var.set(self._format_duration(race_eta_seconds))
 
         self._draw_all_graphs()
 
@@ -2244,6 +2942,7 @@ class ControlCenterGUI:
             "instances": int(self.instances_var.get()),
             "browser": self.browser_var.get().strip() or "auto",
             "auto_start_map": bool(self.auto_start_map_var.get()),
+            "headless_workers": bool(self.headless_workers_var.get()),
         }
 
         ga_cfg = asdict(self._collect_ga_config() or GAConfig())
@@ -2262,9 +2961,19 @@ class ControlCenterGUI:
                 "track_progress_pct": round(self.global_best.metrics.track_progress_pct, 4),
                 "first_checkpoint_progress_pct": round(self.global_best.metrics.first_checkpoint_progress_pct, 4),
                 "distance_to_first_checkpoint": round(self.global_best.metrics.distance_to_first_checkpoint, 6),
+                "checkpoints_cleared": self.global_best.metrics.checkpoints_cleared,
+                "next_checkpoint_index": self.global_best.metrics.next_checkpoint_index,
+                "checkpoint_leg_progress_pct": round(self.global_best.metrics.checkpoint_leg_progress_pct, 4),
+                "distance_to_next_checkpoint_pct": round(self.global_best.metrics.distance_to_next_checkpoint_pct, 4),
                 "finish_frame": self.global_best.metrics.finish_frame,
                 "avg_speed": round(self.global_best.metrics.avg_speed, 4),
                 "max_speed": round(self.global_best.metrics.max_speed, 4),
+                "progress_reward": round(self.global_best.metrics.progress_reward, 4),
+                "checkpoint_reward": round(self.global_best.metrics.checkpoint_reward, 4),
+                "speed_reward": round(self.global_best.metrics.speed_reward, 4),
+                "finish_reward": round(self.global_best.metrics.finish_reward, 4),
+                "stability_reward": round(self.global_best.metrics.stability_reward, 4),
+                "penalty_total": round(self.global_best.metrics.penalty_total, 4),
                 "collision_cost": round(self.global_best.metrics.collision_cost, 4),
                 "airborne_frames": self.global_best.metrics.airborne_frames,
                 "off_track_frames": self.global_best.metrics.off_track_frames,
@@ -2317,6 +3026,38 @@ class ControlCenterGUI:
         self.log(f"Saved snapshot: {info['name']} in progress/{info['track']}")
         self._refresh_snapshot_list(select_name=str(info["name"]))
 
+    def _has_progress_data(self) -> bool:
+        if self.latest_snapshot is not None or self.global_best is not None:
+            return True
+        return any(bool(series) for series in self.history.values())
+
+    def _tick_autosave(self) -> None:
+        try:
+            if not bool(self.autosave_enabled_var.get()):
+                self.autosave_status_var.set("Autosave: disabled")
+            elif not self._has_progress_data():
+                self.autosave_status_var.set("Autosave: waiting for data")
+            else:
+                track = ProgressStore.sanitize_track(self.track_var.get())
+                payload = self._snapshot_payload()
+                max_count = max(1, min(200, int(self.autosave_max_count_var.get())))
+                self.autosave_max_count_var.set(max_count)
+
+                info = self.progress.save_autosave(track, payload, max_count=max_count)
+                self.autosave_status_var.set(
+                    f"Autosave: wrote {info['name']} (max {max_count}, oldest auto-deleted)"
+                )
+                self.autosave_last_var.set(str(info["saved_at"]))
+                self.log(f"Autosaved progress/{info['track']} -> autosaves/{info['track']}/{info['name']}")
+        except Exception as err:
+            self.autosave_status_var.set("Autosave: error")
+            self.log(f"Autosave failed: {err}")
+        finally:
+            try:
+                self.root.after(5 * 60 * 1000, self._tick_autosave)
+            except Exception:
+                pass
+
     def _selected_snapshot_name(self) -> str | None:
         selection = self.snapshot_listbox.curselection()
         if not selection:
@@ -2350,6 +3091,8 @@ class ControlCenterGUI:
                 self.browser_var.set(launch["browser"])
             if isinstance(launch.get("auto_start_map"), bool):
                 self.auto_start_map_var.set(launch["auto_start_map"])
+            if isinstance(launch.get("headless_workers"), bool):
+                self.headless_workers_var.set(launch["headless_workers"])
 
         ga_cfg = data.get("ga_config")
         if isinstance(ga_cfg, dict):
@@ -2415,15 +3158,40 @@ class ControlCenterGUI:
             try:
                 genome = [float(v) for v in best["genome"]]
                 if len(genome) == PythonGATrainer.GENOME_SIZE:
+                    best_checkpoint = int(best.get("max_checkpoint", 0))
+                    derived_cleared = max(0, min(10, best_checkpoint // 12))
+                    if derived_cleared >= 10:
+                        derived_next_idx = 10
+                        derived_leg_progress = 100.0
+                        derived_next_dist = 0.0
+                    else:
+                        derived_next_idx = derived_cleared + 1
+                        leg_start = derived_cleared * 12
+                        leg_end = derived_next_idx * 12
+                        derived_leg_progress = max(
+                            0.0,
+                            min(100.0, ((best_checkpoint - leg_start) / max(1.0, leg_end - leg_start)) * 100.0),
+                        )
+                        derived_next_dist = max(0.0, 100.0 - derived_leg_progress)
                     metrics = CandidateMetrics(
                         fitness=float(best.get("fitness", 0.0)),
-                        max_checkpoint=int(best.get("max_checkpoint", 0)),
+                        max_checkpoint=best_checkpoint,
                         track_progress_pct=float(best.get("track_progress_pct", 0.0)),
                         first_checkpoint_progress_pct=float(best.get("first_checkpoint_progress_pct", 0.0)),
                         distance_to_first_checkpoint=float(best.get("distance_to_first_checkpoint", 0.0)),
+                        checkpoints_cleared=int(best.get("checkpoints_cleared", derived_cleared)),
+                        next_checkpoint_index=int(best.get("next_checkpoint_index", derived_next_idx)),
+                        checkpoint_leg_progress_pct=float(best.get("checkpoint_leg_progress_pct", derived_leg_progress)),
+                        distance_to_next_checkpoint_pct=float(best.get("distance_to_next_checkpoint_pct", derived_next_dist)),
                         finish_frame=(None if best.get("finish_frame") is None else int(best.get("finish_frame"))),
                         avg_speed=float(best.get("avg_speed", 0.0)),
                         max_speed=float(best.get("max_speed", 0.0)),
+                        progress_reward=float(best.get("progress_reward", 0.0)),
+                        speed_reward=float(best.get("speed_reward", 0.0)),
+                        checkpoint_reward=float(best.get("checkpoint_reward", 0.0)),
+                        finish_reward=float(best.get("finish_reward", 0.0)),
+                        stability_reward=float(best.get("stability_reward", 0.0)),
+                        penalty_total=float(best.get("penalty_total", 0.0)),
                         collision_cost=float(best.get("collision_cost", 0.0)),
                         airborne_frames=int(best.get("airborne_frames", 0)),
                         off_track_frames=int(best.get("off_track_frames", 0)),
@@ -2473,9 +3241,15 @@ class ControlCenterGUI:
             self.best_finish_var.set("-")
             self.best_finish_time_var.set("-")
             self.track_progress_var.set("-")
+            self.next_checkpoint_var.set("-")
+            self.completed_checkpoints_var.set("-")
             self.first_cp_progress_var.set("-")
             self.first_cp_distance_var.set("-")
             self.first_cp_reached_var.set("-")
+            self.track_progress_bar_var.set(0.0)
+            self.leg_progress_bar_var.set(0.0)
+            self.completion_confidence_bar_var.set(0.0)
+            self.race_completion_eta_var.set("-")
             self.best_genome_text.delete("1.0", tk.END)
             self.best_genome_text.insert("1.0", "(no genome yet)")
             return
@@ -2486,9 +3260,28 @@ class ControlCenterGUI:
         self.best_finish_var.set("-" if m.finish_frame is None else str(m.finish_frame))
         self.best_finish_time_var.set("-" if m.finish_frame is None else f"{m.finish_frame / 60.0:.2f}")
         self.track_progress_var.set(f"{m.track_progress_pct:.1f}%")
-        self.first_cp_progress_var.set(f"{m.first_checkpoint_progress_pct:.1f}%")
-        self.first_cp_distance_var.set(f"{m.distance_to_first_checkpoint * 100.0:.1f}%")
-        self.first_cp_reached_var.set("Yes" if m.first_checkpoint_progress_pct >= 100.0 else "No")
+        self.next_checkpoint_var.set(str(m.next_checkpoint_index))
+        self.completed_checkpoints_var.set(str(m.checkpoints_cleared))
+        self.first_cp_progress_var.set(f"{m.checkpoint_leg_progress_pct:.1f}%")
+        self.first_cp_distance_var.set(f"{m.distance_to_next_checkpoint_pct:.1f}%")
+        self.first_cp_reached_var.set("Yes" if m.distance_to_next_checkpoint_pct <= 0.001 else "No")
+        self.track_progress_bar_var.set(max(0.0, min(100.0, m.track_progress_pct)))
+        self.leg_progress_bar_var.set(max(0.0, min(100.0, m.checkpoint_leg_progress_pct)))
+        completion_confidence = (
+            m.track_progress_pct * 0.62
+            + m.checkpoint_leg_progress_pct * 0.24
+            + min(20.0, m.avg_speed / 9.5)
+            - m.fall_events * 2.8
+            - max(0.0, -m.min_y - 1.8) * 2.2
+        )
+        self.completion_confidence_bar_var.set(max(0.0, min(100.0, completion_confidence)))
+        self.progress_summary_var.set(
+            f"CP {m.max_checkpoint}/120 | cleared {m.checkpoints_cleared}/10 | "
+            f"next CP {m.next_checkpoint_index} in {m.distance_to_next_checkpoint_pct:.1f}% | "
+            f"speed {m.avg_speed:.1f} | falls {m.fall_events}"
+        )
+        if m.finish_frame is not None:
+            self.race_completion_eta_var.set("Complete (already solved)")
 
         payload = {
             "fitness": round(m.fitness, 4),
@@ -2496,9 +3289,19 @@ class ControlCenterGUI:
             "track_progress_pct": round(m.track_progress_pct, 4),
             "first_checkpoint_progress_pct": round(m.first_checkpoint_progress_pct, 4),
             "distance_to_first_checkpoint": round(m.distance_to_first_checkpoint, 6),
+            "checkpoints_cleared": m.checkpoints_cleared,
+            "next_checkpoint_index": m.next_checkpoint_index,
+            "checkpoint_leg_progress_pct": round(m.checkpoint_leg_progress_pct, 4),
+            "distance_to_next_checkpoint_pct": round(m.distance_to_next_checkpoint_pct, 4),
             "finish_frame": m.finish_frame,
             "avg_speed": round(m.avg_speed, 4),
             "max_speed": round(m.max_speed, 4),
+            "progress_reward": round(m.progress_reward, 4),
+            "checkpoint_reward": round(m.checkpoint_reward, 4),
+            "speed_reward": round(m.speed_reward, 4),
+            "finish_reward": round(m.finish_reward, 4),
+            "stability_reward": round(m.stability_reward, 4),
+            "penalty_total": round(m.penalty_total, 4),
             "collision_cost": round(m.collision_cost, 4),
             "airborne_frames": m.airborne_frames,
             "off_track_frames": m.off_track_frames,
@@ -2537,6 +3340,53 @@ class ControlCenterGUI:
             self.snapshot_listbox.selection_set(target_idx)
             self.snapshot_listbox.see(target_idx)
 
+    def _refresh_instance_progress_panel(self) -> None:
+        if not hasattr(self, "instance_progress_tree"):
+            return
+
+        rows = self.browser.get_instance_progress_rows()
+        tree = self.instance_progress_tree
+        tree.delete(*tree.get_children())
+
+        if not rows:
+            tree.insert("", tk.END, values=("-", "-", "-", "-", "No instances launched"))
+            self.instance_progress_summary_var.set("No instances launched yet.")
+            return
+
+        alive_count = 0
+        headless_count = 0
+        main_count = 0
+        for row in rows:
+            run_id = str(row.get("run_id", "-"))
+            mode = str(row.get("mode", "-"))
+            status = str(row.get("status", "-"))
+            progress = float(row.get("progress_pct", 0.0))
+            detail = str(row.get("detail", ""))
+            alive = bool(row.get("alive", False))
+
+            if alive:
+                alive_count += 1
+            if mode == "headless":
+                headless_count += 1
+            if mode == "main":
+                main_count += 1
+
+            tree.insert(
+                "",
+                tk.END,
+                values=(
+                    run_id,
+                    mode,
+                    status,
+                    f"{progress:.0f}%",
+                    detail + ("" if alive else " (closed)"),
+                ),
+            )
+
+        self.instance_progress_summary_var.set(
+            f"Main: {main_count} | Headless workers: {headless_count} | Alive: {alive_count}/{len(rows)}"
+        )
+
     # ---------- main loop ----------
 
     def _tick_poll_events(self) -> None:
@@ -2554,7 +3404,8 @@ class ControlCenterGUI:
                 break
             self._consume_update(update)
 
-        self.instances_live_var.set(f"Run windows alive: {self.browser.running_count()}")
+        self.instances_live_var.set(f"Run instances alive: {self.browser.running_count()}")
+        self._refresh_instance_progress_panel()
         self.root.after(140, self._tick_poll_events)
 
     def on_close(self) -> None:
