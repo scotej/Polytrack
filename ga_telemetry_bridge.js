@@ -26,6 +26,12 @@
 
   var RUN_ID = readRunId();
   var TRACK_PROFILE = (readQueryParam("gaTrack") || "summer1").toLowerCase();
+  var AUTO_START_RAW = String(readQueryParam("gaAutoStart") || "").toLowerCase();
+  var AUTO_START_ENABLED =
+    AUTO_START_RAW === "1" ||
+    AUTO_START_RAW === "true" ||
+    AUTO_START_RAW === "yes" ||
+    AUTO_START_RAW === "on";
 
   var TELEMETRY_CHANNEL_NAME = "polytrack_ga_telemetry_v1_" + RUN_ID;
   var CONTROL_CHANNEL_NAME = "polytrack_ga_control_v1_" + RUN_ID;
@@ -53,6 +59,9 @@
   var MAX_CONTROL_TTL_MS = 5000;
 
   var SIM_MESSAGE_TYPE_CONTROL_CAR = 6;
+  var SIM_MESSAGE_TYPE_CREATE_CAR = 3;
+  var SIM_MESSAGE_TYPE_DELETE_CAR = 4;
+  var SIM_MESSAGE_TYPE_START_CAR = 5;
 
   var telemetryChannel = null;
   var controlChannel = null;
@@ -88,6 +97,13 @@
   var controlOverride = null;
   var controlOverrideExpiryTick = 0;
   var controlOverrideCarId = null;
+  var preferredControlCarId = null;
+  var controllableCarIds = Object.create(null);
+  var replayCarIds = Object.create(null);
+  var knownCarIdMax = -1;
+  var lastCreateCarTemplate = null;
+  var spawnedControlCarId = null;
+  var lastSpawnAttemptTick = 0;
   var pendingResetPulse = false;
 
   var lastControlSentTick = 0;
@@ -98,10 +114,130 @@
   var lastPositionByCarId = Object.create(null);
 
   var hookSet = typeof WeakSet === "function" ? new WeakSet() : null;
+  var workerRealtimeHint = typeof WeakMap === "function" ? new WeakMap() : null;
   var HOOK_FLAG = "__gaTelemetryHookedWorkerV2";
+  var AUTO_START_TRACK_LABEL = null;
+  var autoStartDone = !AUTO_START_ENABLED;
+  var autoStartStartTick = Date.now();
+  var autoStartLastTick = 0;
+  var autoStartLastAction = "";
+  var autoStartWatchExitCycles = 0;
+  var autoStartLastEscapeTick = 0;
 
   window.__polytrackGaTelemetryBridgeLoaded = true;
   window.__polytrackGaRunId = RUN_ID;
+
+  function countTrueEntries(mapObj) {
+    if (!mapObj || typeof mapObj !== "object") {
+      return 0;
+    }
+    var count = 0;
+    for (var key in mapObj) {
+      if (!Object.prototype.hasOwnProperty.call(mapObj, key)) {
+        continue;
+      }
+      if (mapObj[key]) {
+        count += 1;
+      }
+    }
+    return count;
+  }
+
+  function isKnownControllableCarId(carId) {
+    if (typeof carId !== "number" || !Number.isFinite(carId)) {
+      return false;
+    }
+    var key = String(carId);
+    if (!Object.prototype.hasOwnProperty.call(controllableCarIds, key)) {
+      return false;
+    }
+    return !!controllableCarIds[key] && !replayCarIds[key];
+  }
+
+  function buildControlState(selectedState) {
+    var selectedCarId =
+      selectedState && typeof selectedState.id === "number" && Number.isFinite(selectedState.id)
+        ? selectedState.id
+        : null;
+    var preferredCarId =
+      typeof preferredControlCarId === "number" && Number.isFinite(preferredControlCarId)
+        ? preferredControlCarId
+        : null;
+    var activeCarId = preferredCarId;
+    if (activeCarId === null && typeof lastControlSentCarId === "number" && Number.isFinite(lastControlSentCarId)) {
+      activeCarId = lastControlSentCarId;
+    }
+    if (activeCarId === null && selectedCarId !== null && isKnownControllableCarId(selectedCarId)) {
+      activeCarId = selectedCarId;
+    }
+    var controlReady = activeCarId !== null && isKnownControllableCarId(activeCarId);
+    return {
+      ready: controlReady,
+      preferredCarId: preferredCarId,
+      activeCarId: activeCarId,
+      selectedCarId: selectedCarId,
+      controllableCount: countTrueEntries(controllableCarIds),
+      replayCount: countTrueEntries(replayCarIds),
+    };
+  }
+
+  function proxiedApiUrl(rawUrl) {
+    var url = String(rawUrl || "");
+    if (url.indexOf("https://vps.kodub.com/") !== 0) {
+      return url;
+    }
+    return "/__ga_proxy?url=" + encodeURIComponent(url);
+  }
+
+  function installApiProxyHooks() {
+    if (window.__polytrackGaApiProxyInstalled) {
+      return;
+    }
+    window.__polytrackGaApiProxyInstalled = true;
+
+    try {
+      var nativeFetch = window.fetch;
+      if (typeof nativeFetch === "function") {
+        window.fetch = function () {
+          var args = Array.prototype.slice.call(arguments);
+          if (args.length > 0) {
+            var input = args[0];
+            try {
+              if (typeof input === "string") {
+                args[0] = proxiedApiUrl(input);
+              } else if (typeof Request === "function" && input instanceof Request) {
+                var proxiedRequestUrl = proxiedApiUrl(input.url || "");
+                if (proxiedRequestUrl !== input.url) {
+                  args[0] = new Request(proxiedRequestUrl, input);
+                }
+              }
+            } catch (err) {}
+          }
+          return nativeFetch.apply(this, args);
+        };
+      }
+    } catch (err) {}
+
+    try {
+      var NativeXHR = window.XMLHttpRequest;
+      if (NativeXHR && NativeXHR.prototype) {
+        var nativeOpen = NativeXHR.prototype.open;
+        if (typeof nativeOpen === "function") {
+          NativeXHR.prototype.open = function () {
+            var args = Array.prototype.slice.call(arguments);
+            if (args.length >= 2) {
+              try {
+                args[1] = proxiedApiUrl(args[1]);
+              } catch (err) {}
+            }
+            return nativeOpen.apply(this, args);
+          };
+        }
+      }
+    } catch (err) {}
+  }
+
+  installApiProxyHooks();
 
   function clampInt(value, minValue, maxValue, fallback) {
     var n = Number(value);
@@ -117,6 +253,25 @@
     }
     return n;
   }
+
+  function normalizeText(value) {
+    return String(value || "")
+      .toLowerCase()
+      .replace(/\s+/g, " ")
+      .trim();
+  }
+
+  function trackProfileToButtonLabel(trackProfile) {
+    var match = /^([a-z]+)(\d+)$/.exec(String(trackProfile || "").toLowerCase());
+    if (!match) {
+      return "Summer 1";
+    }
+    var season = match[1];
+    var num = match[2];
+    return season.charAt(0).toUpperCase() + season.slice(1) + " " + num;
+  }
+
+  AUTO_START_TRACK_LABEL = trackProfileToButtonLabel(TRACK_PROFILE);
 
   function round(value, digits) {
     if (typeof value !== "number" || !isFinite(value)) {
@@ -472,7 +627,236 @@
     lastStatusTick = Date.now();
   }
 
+  function runAutoStartStep(now) {
+    if (!AUTO_START_ENABLED || autoStartDone) {
+      return;
+    }
+    if (sessionActive) {
+      autoStartDone = true;
+      return;
+    }
+    if (now - autoStartStartTick > 120000) {
+      autoStartDone = true;
+      pushStatus(false, "auto-start-timeout");
+      return;
+    }
+    if (now - autoStartLastTick < 550) {
+      return;
+    }
+    autoStartLastTick = now;
+
+    function isVisibleButton(button) {
+      if (!button || !button.isConnected) {
+        return false;
+      }
+      var style = window.getComputedStyle(button);
+      if (!style || style.display === "none" || style.visibility === "hidden") {
+        return false;
+      }
+      var rect = button.getBoundingClientRect();
+      return rect.width > 1 && rect.height > 1;
+    }
+
+    function allCandidates() {
+      var selectors = [
+        "button",
+        "[role='button']",
+        ".button",
+        "a[role='button']",
+        "div[role='button']",
+      ];
+      var out = [];
+      var seen = [];
+      for (var s = 0; s < selectors.length; s += 1) {
+        var nodes = Array.prototype.slice.call(document.querySelectorAll(selectors[s]));
+        for (var n = 0; n < nodes.length; n += 1) {
+          var node = nodes[n];
+          if (!node || seen.indexOf(node) >= 0) {
+            continue;
+          }
+          seen.push(node);
+          out.push(node);
+        }
+      }
+      return out;
+    }
+
+    function clickFirst(predicate, candidates) {
+      for (var i = 0; i < candidates.length; i += 1) {
+        var button = candidates[i];
+        if (!isVisibleButton(button)) {
+          continue;
+        }
+        var text = normalizeText(button.textContent || "");
+        if (!text) {
+          continue;
+        }
+        if (!predicate(text, button)) {
+          continue;
+        }
+        try {
+          button.click();
+          return text;
+        } catch (err) {}
+      }
+      return null;
+    }
+
+    var actions = [];
+    var target = normalizeText(AUTO_START_TRACK_LABEL);
+    var candidates = allCandidates();
+    var uiTexts = [];
+    for (var u = 0; u < candidates.length; u += 1) {
+      var text = normalizeText(candidates[u] && candidates[u].textContent);
+      if (text && uiTexts.indexOf(text) < 0) {
+        uiTexts.push(text);
+      }
+    }
+    var leaderboardButtons = [];
+    for (var lb = 0; lb < candidates.length; lb += 1) {
+      var candidate = candidates[lb];
+      if (!isVisibleButton(candidate)) {
+        continue;
+      }
+      if (normalizeText(candidate.className || "").indexOf("button main") >= 0) {
+        leaderboardButtons.push(candidate);
+      }
+    }
+    var selectedOpponents = 0;
+    var opponentSelectionChanged = false;
+    for (var so = 0; so < leaderboardButtons.length; so += 1) {
+      if (normalizeText(leaderboardButtons[so].className || "").indexOf("selected") >= 0) {
+        selectedOpponents += 1;
+      }
+    }
+    if (leaderboardButtons.length > 0 && selectedOpponents < 3) {
+      for (var pick = 0; pick < leaderboardButtons.length && selectedOpponents < 3; pick += 1) {
+        var entry = leaderboardButtons[pick];
+        if (normalizeText(entry.className || "").indexOf("selected") >= 0) {
+          continue;
+        }
+        try {
+          entry.click();
+          selectedOpponents += 1;
+          opponentSelectionChanged = true;
+          actions.push("opponent-select:" + String(selectedOpponents));
+        } catch (err) {}
+      }
+    }
+    var hasWatchButton = false;
+    var hasPlayButton = false;
+    for (var wp = 0; wp < candidates.length; wp += 1) {
+      var watchCandidate = candidates[wp];
+      if (!isVisibleButton(watchCandidate)) {
+        continue;
+      }
+      var watchText = normalizeText(watchCandidate.textContent || "");
+      var watchClass = normalizeText(watchCandidate.className || "");
+      if (watchClass.indexOf("button watch") >= 0) {
+        hasWatchButton = true;
+      }
+      if (watchText === "play" && watchClass.indexOf("button play") >= 0) {
+        hasPlayButton = true;
+      }
+    }
+
+    var canPressPlay = !(leaderboardButtons.length > 0 && selectedOpponents <= 0);
+    if (opponentSelectionChanged) {
+      // Let selection state settle one cycle before pressing play.
+      canPressPlay = false;
+    }
+    if (hasWatchButton && hasPlayButton && leaderboardButtons.length === 0) {
+      // Track detail/replay UI still initializing opponents.
+      canPressPlay = false;
+    }
+    var hasWatchExit = uiTexts.indexOf("watch") >= 0 && uiTexts.indexOf("exit") >= 0;
+    if (hasWatchExit) {
+      canPressPlay = false;
+    }
+    autoStartWatchExitCycles = hasWatchExit ? autoStartWatchExitCycles + 1 : 0;
+
+    if (hasWatchExit && autoStartWatchExitCycles >= 6) {
+      var exitAction = clickFirst(function (text) {
+        return text === "exit" || text === "back" || text === "quit";
+      }, candidates);
+      if (exitAction) {
+        actions.push("exit:" + exitAction);
+      } else if (autoStartWatchExitCycles >= 12 && now - autoStartLastEscapeTick >= 2200) {
+        autoStartLastEscapeTick = now;
+        try {
+          var evInit = {
+            key: "Escape",
+            code: "Escape",
+            keyCode: 27,
+            which: 27,
+            bubbles: true,
+            cancelable: true,
+          };
+          window.dispatchEvent(new KeyboardEvent("keydown", evInit));
+          window.dispatchEvent(new KeyboardEvent("keyup", evInit));
+          actions.push("key:escape");
+        } catch (err) {}
+      }
+    }
+
+    var modalAction = clickFirst(function (text) {
+      return (
+        text === "continue" ||
+        text === "ok" ||
+        text === "okay" ||
+        text === "got it" ||
+        text === "close" ||
+        text === "dismiss" ||
+        text === "resume"
+      );
+    }, candidates);
+    if (modalAction) {
+      actions.push("modal:" + modalAction);
+    }
+
+    var officialTracks = clickFirst(function (text) {
+      return text.indexOf("official tracks") >= 0;
+    }, candidates);
+    if (officialTracks) {
+      actions.push("official:" + officialTracks);
+    }
+
+    var selectTrack = clickFirst(function (text) {
+      return text === target || text.indexOf(target) >= 0;
+    }, candidates);
+    if (selectTrack) {
+      actions.push("track:" + selectTrack);
+    }
+
+    var classPlay = canPressPlay
+      ? clickFirst(function (text, button) {
+          var cls = normalizeText(button.className || "");
+          return text === "play" && cls.indexOf("play") >= 0;
+        }, candidates)
+      : null;
+    if (classPlay) {
+      actions.push("play-class:" + classPlay);
+    }
+
+    var playMain = canPressPlay
+      ? clickFirst(function (text) {
+          return text === "play";
+        }, candidates)
+      : null;
+    if (playMain) {
+      actions.push("play-main:" + playMain);
+    }
+
+    if (actions.length > 0) {
+      autoStartLastAction = actions[actions.length - 1];
+      if (now - lastStatusTick > 1400) {
+        pushStatus(false, "auto-start-" + autoStartLastAction.slice(0, 28));
+      }
+    }
+  }
+
   function pushBridgeConfig(reason) {
+    var controlState = buildControlState(null);
     publish(
       {
         type: "bridge-config",
@@ -488,6 +872,12 @@
           overrideActive: !!controlOverride,
           overrideCarId: controlOverrideCarId,
           resetPulsePending: pendingResetPulse,
+          ready: controlState.ready,
+          preferredCarId: controlState.preferredCarId,
+          activeCarId: controlState.activeCarId,
+          selectedCarId: controlState.selectedCarId,
+          controllableCount: controlState.controllableCount,
+          replayCount: controlState.replayCount,
         },
         sessionId: sessionId,
         sentAt: Date.now(),
@@ -636,10 +1026,15 @@
 
     if (data.type === "request-bridge-info") {
       pushBridgeConfig("info-request");
+      return;
+    }
+
+    if (data.type === "ensure-control") {
+      maybeSpawnControllableCar(Date.now());
     }
   }
 
-  function applyControlOverride(now, selectedState) {
+  function applyControlOverride(now, selectedState, rawStates) {
     if (!activeSimulationWorker || !selectedState || typeof selectedState.id !== "number") {
       return;
     }
@@ -654,7 +1049,56 @@
     }
 
     var controls = controlOverride;
-    var carId = typeof controlOverrideCarId === "number" ? controlOverrideCarId : selectedState.id;
+    var carId = null;
+    if (typeof controlOverrideCarId === "number") {
+      carId = controlOverrideCarId;
+    } else if (typeof preferredControlCarId === "number") {
+      carId = preferredControlCarId;
+    } else {
+      for (var knownId in controllableCarIds) {
+        if (!Object.prototype.hasOwnProperty.call(controllableCarIds, knownId)) {
+          continue;
+        }
+        if (!controllableCarIds[knownId]) {
+          continue;
+        }
+        var parsed = Number(knownId);
+        if (Number.isFinite(parsed)) {
+          carId = parsed;
+          break;
+        }
+      }
+    }
+    if (carId === null) {
+      maybeSpawnControllableCar(now);
+      if (typeof preferredControlCarId === "number") {
+        carId = preferredControlCarId;
+      }
+    }
+    if (carId === null) {
+      if (Array.isArray(rawStates) && rawStates.length <= 1) {
+        // Single-car fallback remains safe.
+        carId = selectedState.id;
+      } else {
+        // Multi-car session without known controllable id: avoid sending unsafe controls.
+        return;
+      }
+    }
+
+    if (
+      typeof carId !== "number" ||
+      !Number.isFinite(carId) ||
+      (Object.prototype.hasOwnProperty.call(replayCarIds, String(carId)) && replayCarIds[String(carId)])
+    ) {
+      return;
+    }
+
+    if (
+      typeof preferredControlCarId !== "number" &&
+      Object.prototype.hasOwnProperty.call(controllableCarIds, String(carId))
+    ) {
+      preferredControlCarId = carId;
+    }
 
     if (
       now - lastControlSentTick < runtimeConfig.controlMinIntervalMs &&
@@ -689,7 +1133,75 @@
         clearControlOverride(true);
       }
     } catch (err) {
+      var text = String((err && err.message) || err || "");
+      if (text.toLowerCase().indexOf("uncontrollable") >= 0) {
+        if (typeof carId === "number" && Number.isFinite(carId)) {
+          controllableCarIds[String(carId)] = false;
+          replayCarIds[String(carId)] = true;
+        }
+        preferredControlCarId = null;
+      }
       reportError("control-postMessage", err);
+    }
+  }
+
+  function maybeSpawnControllableCar(now) {
+    if (!activeSimulationWorker || !lastCreateCarTemplate) {
+      return;
+    }
+    if (typeof preferredControlCarId === "number") {
+      return;
+    }
+    if (spawnedControlCarId !== null && controllableCarIds[String(spawnedControlCarId)]) {
+      preferredControlCarId = spawnedControlCarId;
+      return;
+    }
+    if (now - lastSpawnAttemptTick < 2500) {
+      return;
+    }
+    lastSpawnAttemptTick = now;
+
+    var nextId = Math.max(knownCarIdMax + 1, 32);
+    if (!Number.isFinite(nextId)) {
+      nextId = 32;
+    }
+
+    var payload = {
+      messageType: SIM_MESSAGE_TYPE_CREATE_CAR,
+      carId: nextId,
+      mountainVertices: lastCreateCarTemplate.mountainVertices,
+      mountainOffset: lastCreateCarTemplate.mountainOffset,
+      trackData: lastCreateCarTemplate.trackData,
+      carCollisionShapeVertices: lastCreateCarTemplate.carCollisionShapeVertices,
+      carMassOffset: lastCreateCarTemplate.carMassOffset,
+      carRecording: null,
+    };
+
+    try {
+      var realtime = true;
+      if (workerRealtimeHint) {
+        var hint = workerRealtimeHint.get(activeSimulationWorker);
+        if (typeof hint === "boolean") {
+          realtime = hint;
+        }
+      }
+      var startPayload = {
+        messageType: SIM_MESSAGE_TYPE_START_CAR,
+        carId: nextId,
+      };
+      if (!realtime) {
+        startPayload.targetSimulationTimeFrames = 999999999;
+      }
+      activeSimulationWorker.postMessage(payload);
+      activeSimulationWorker.postMessage(startPayload);
+      controllableCarIds[String(nextId)] = true;
+      replayCarIds[String(nextId)] = false;
+      preferredControlCarId = nextId;
+      spawnedControlCarId = nextId;
+      knownCarIdMax = Math.max(knownCarIdMax, nextId);
+      pushStatus(false, "spawned-controllable-car");
+    } catch (err) {
+      reportError("spawn-controllable-car", err);
     }
   }
 
@@ -707,6 +1219,49 @@
     var selectedFrame = -1;
     var selectedIsActive = false;
     var activeNow = false;
+    var preferredState = null;
+
+    if (typeof preferredControlCarId === "number") {
+      for (var j = 0; j < rawStates.length; j += 1) {
+        var maybePreferred = rawStates[j];
+        if (!maybePreferred || typeof maybePreferred !== "object") {
+          continue;
+        }
+        if (typeof maybePreferred.id === "number" && maybePreferred.id === preferredControlCarId) {
+          preferredState = maybePreferred;
+          break;
+        }
+      }
+    }
+
+    if (!preferredState) {
+      for (var knownId in controllableCarIds) {
+        if (!Object.prototype.hasOwnProperty.call(controllableCarIds, knownId)) {
+          continue;
+        }
+        if (!controllableCarIds[knownId]) {
+          continue;
+        }
+        var parsedKnownId = Number(knownId);
+        if (!Number.isFinite(parsedKnownId)) {
+          continue;
+        }
+        for (var jj = 0; jj < rawStates.length; jj += 1) {
+          var maybeKnown = rawStates[jj];
+          if (!maybeKnown || typeof maybeKnown !== "object") {
+            continue;
+          }
+          if (typeof maybeKnown.id === "number" && maybeKnown.id === parsedKnownId) {
+            preferredState = maybeKnown;
+            preferredControlCarId = parsedKnownId;
+            break;
+          }
+        }
+        if (preferredState) {
+          break;
+        }
+      }
+    }
 
     for (var i = 0; i < rawStates.length; i += 1) {
       var current = rawStates[i];
@@ -741,6 +1296,12 @@
       }
     }
 
+    if (preferredState) {
+      selectedState = preferredState;
+      selectedFrame = typeof preferredState.frames === "number" ? preferredState.frames : -1;
+      selectedIsActive = isMapState(preferredState);
+    }
+
     if (!selectedState) {
       return;
     }
@@ -748,11 +1309,7 @@
     var now = Date.now();
 
     // Apply trainer controls regardless of whether telemetry consumer is active.
-    applyControlOverride(now, selectedState);
-
-    if (!hasActiveListener) {
-      return;
-    }
+    applyControlOverride(now, selectedState, rawStates);
 
     if (activeNow) {
       lastActiveTick = now;
@@ -761,12 +1318,23 @@
         sessionId += 1;
         pushStatus(true, "map-opened");
       }
+      if (AUTO_START_ENABLED && !autoStartDone) {
+        autoStartDone = true;
+        autoStartLastAction = "map-opened";
+      }
+    }
 
+    if (!hasActiveListener) {
+      return;
+    }
+
+    if (activeNow) {
       if (shouldEmitTelemetry(now)) {
         var sanitized = sanitizeState(selectedState);
         if (!sanitized) {
           return;
         }
+        var controlState = buildControlState(selectedState);
 
         publish(
           {
@@ -778,6 +1346,12 @@
             detailLevel: runtimeConfig.detailLevel,
             sentAt: now,
             cars: [sanitized],
+            controlReady: controlState.ready,
+            controlCarId: controlState.activeCarId,
+            preferredControlCarId: controlState.preferredCarId,
+            selectedCarId: controlState.selectedCarId,
+            controllableCount: controlState.controllableCount,
+            replayCount: controlState.replayCount,
           },
           { persistStorage: !telemetryChannel }
         );
@@ -804,7 +1378,20 @@
     }
 
     worker.addEventListener("message", function (event) {
-      processWorkerMessage(event && event.data);
+      var data = event && event.data;
+      if (data && typeof data === "object" && Array.isArray(data.carStates)) {
+        var mayUseWorker = true;
+        if (workerRealtimeHint) {
+          var realtimeHint = workerRealtimeHint.get(worker);
+          if (typeof realtimeHint === "boolean") {
+            mayUseWorker = realtimeHint;
+          }
+        }
+        if (mayUseWorker) {
+          activeSimulationWorker = worker;
+        }
+      }
+      processWorkerMessage(data);
     });
   }
 
@@ -851,8 +1438,76 @@
           typeof message === "object" &&
           Object.prototype.hasOwnProperty.call(message, "messageType")
         ) {
-          activeSimulationWorker = this;
+          var messageType = Number(message.messageType);
           attachToWorker(this);
+          if (messageType === 0 && workerRealtimeHint && typeof message.isRealtime === "boolean") {
+            workerRealtimeHint.set(this, !!message.isRealtime);
+            if (message.isRealtime) {
+              activeSimulationWorker = this;
+            }
+          }
+          if (messageType === SIM_MESSAGE_TYPE_CREATE_CAR && typeof message.carId === "number") {
+            var createIdKey = String(message.carId);
+            knownCarIdMax = Math.max(knownCarIdMax, message.carId);
+            var hasRecordingKey = Object.prototype.hasOwnProperty.call(message, "carRecording");
+            var hasReplayRecording = hasRecordingKey && message.carRecording !== null;
+            var maybeTemplate = {
+              mountainVertices: message.mountainVertices,
+              mountainOffset: message.mountainOffset,
+              trackData: message.trackData,
+              carCollisionShapeVertices: message.carCollisionShapeVertices,
+              carMassOffset: message.carMassOffset,
+            };
+            if (
+              maybeTemplate &&
+              maybeTemplate.mountainVertices &&
+              maybeTemplate.mountainOffset &&
+              maybeTemplate.trackData &&
+              maybeTemplate.carCollisionShapeVertices &&
+              maybeTemplate.carMassOffset
+            ) {
+              lastCreateCarTemplate = maybeTemplate;
+            }
+            if (hasReplayRecording) {
+              replayCarIds[createIdKey] = true;
+              if (!Object.prototype.hasOwnProperty.call(controllableCarIds, createIdKey)) {
+                controllableCarIds[createIdKey] = false;
+              }
+            } else {
+              controllableCarIds[createIdKey] = true;
+              replayCarIds[createIdKey] = false;
+              preferredControlCarId = message.carId;
+            }
+          } else if (messageType === SIM_MESSAGE_TYPE_START_CAR && typeof message.carId === "number") {
+            var startIdKey = String(message.carId);
+            var targetFrames = Number(message.targetSimulationTimeFrames);
+            if (Number.isFinite(targetFrames) && targetFrames >= 0) {
+              // Timed start frames are replay/ghost runs, not the controllable player.
+              replayCarIds[startIdKey] = true;
+              controllableCarIds[startIdKey] = false;
+              if (preferredControlCarId === message.carId) {
+                preferredControlCarId = null;
+              }
+            }
+          } else if (messageType === SIM_MESSAGE_TYPE_DELETE_CAR && typeof message.carId === "number") {
+            var deleteIdKey = String(message.carId);
+            delete replayCarIds[deleteIdKey];
+            delete controllableCarIds[deleteIdKey];
+            if (spawnedControlCarId === message.carId) {
+              spawnedControlCarId = null;
+            }
+            if (preferredControlCarId === message.carId) {
+              preferredControlCarId = null;
+            }
+          }
+          if (
+            messageType === SIM_MESSAGE_TYPE_CONTROL_CAR &&
+            typeof message.carId === "number"
+          ) {
+            preferredControlCarId = message.carId;
+            controllableCarIds[String(message.carId)] = true;
+            replayCarIds[String(message.carId)] = false;
+          }
         }
         return nativePostMessage.apply(this, arguments);
       };
@@ -897,6 +1552,7 @@
 
   setInterval(function () {
     var now = Date.now();
+    runAutoStartStep(now);
 
     refreshListenerPresence(now);
 

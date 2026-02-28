@@ -28,25 +28,33 @@ import subprocess
 import tempfile
 import threading
 import time
+import traceback
+import ssl
 import tkinter as tk
 import urllib.parse
+import urllib.request
 import webbrowser
 from dataclasses import asdict
 from dataclasses import dataclass
 from dataclasses import field
 from tkinter import messagebox
 from tkinter import ttk
+from typing import Callable
 
 try:
     from selenium import webdriver
+    from selenium.webdriver.common.action_chains import ActionChains
     from selenium.webdriver.common.by import By
+    from selenium.webdriver.common.keys import Keys
     from selenium.webdriver.support import expected_conditions as EC
     from selenium.webdriver.support.ui import WebDriverWait
 
     SELENIUM_AVAILABLE = True
 except Exception:  # pragma: no cover - optional dependency
     webdriver = None
+    ActionChains = None
     By = None
+    Keys = None
     EC = None
     WebDriverWait = None
     SELENIUM_AVAILABLE = False
@@ -168,6 +176,9 @@ def chromium_flags(profile_dir: str, window_index: int) -> list[str]:
 
 
 class QuietHTTPRequestHandler(http.server.SimpleHTTPRequestHandler):
+    PROXY_ROUTE = "/__ga_proxy"
+    PROXY_ALLOWED_HOSTS = {"vps.kodub.com"}
+
     def log_message(self, format: str, *args) -> None:
         pass
 
@@ -176,6 +187,60 @@ class QuietHTTPRequestHandler(http.server.SimpleHTTPRequestHandler):
         self.send_header("Pragma", "no-cache")
         self.send_header("Expires", "0")
         super().end_headers()
+
+    def _handle_proxy(self) -> None:
+        parsed = urllib.parse.urlparse(self.path)
+        if parsed.path != self.PROXY_ROUTE:
+            self.send_error(404)
+            return
+
+        qs = urllib.parse.parse_qs(parsed.query, keep_blank_values=False)
+        target = str((qs.get("url") or [""])[0]).strip()
+        if not target:
+            self.send_error(400, "Missing 'url' query parameter")
+            return
+
+        target_parsed = urllib.parse.urlparse(target)
+        if target_parsed.scheme != "https" or target_parsed.netloc not in self.PROXY_ALLOWED_HOSTS:
+            self.send_error(403, "Proxy target is not allowed")
+            return
+
+        try:
+            req = urllib.request.Request(
+                target,
+                headers={
+                    "User-Agent": "PolyTrackGAControlCenter/1.0",
+                    "Accept": "*/*",
+                },
+            )
+            with urllib.request.urlopen(req, timeout=15, context=ssl._create_unverified_context()) as resp:
+                body = resp.read()
+                status = int(getattr(resp, "status", 200) or 200)
+                content_type = str(resp.headers.get("Content-Type", "application/octet-stream"))
+        except Exception as err:
+            self.send_error(502, f"Upstream fetch failed: {err}")
+            return
+
+        self.send_response(status)
+        self.send_header("Content-Type", content_type)
+        self.send_header("Content-Length", str(len(body)))
+        self.send_header("Access-Control-Allow-Origin", "*")
+        self.end_headers()
+        try:
+            self.wfile.write(body)
+        except Exception:
+            pass
+
+    def do_GET(self) -> None:
+        parsed = urllib.parse.urlparse(self.path)
+        if parsed.path == self.PROXY_ROUTE:
+            self._handle_proxy()
+            return
+        try:
+            super().do_GET()
+        except (BrokenPipeError, ConnectionResetError):
+            # Browser closed while static asset streamed; safe to ignore.
+            return
 
 
 class StaticServer:
@@ -244,6 +309,7 @@ class BrowserRunManager:
         self.logger = logger
         self.runs: dict[str, RunWindow] = {}
         self.selenium_drivers: dict[str, object] = {}
+        self.live_eval_counts: dict[str, int] = {}
 
     def _set_run_state(
         self,
@@ -266,13 +332,9 @@ class BrowserRunManager:
 
     def _run_alive(self, run: RunWindow) -> bool:
         if run.run_id in self.selenium_drivers:
-            driver = self.selenium_drivers.get(run.run_id)
-            if driver is None:
-                return False
-            try:
-                return len(driver.window_handles) > 0
-            except Exception:
-                return False
+            # Avoid cross-thread WebDriver calls from the UI loop while trainer scripts run.
+            # We treat registered Selenium sessions as alive unless explicitly removed.
+            return self.selenium_drivers.get(run.run_id) is not None
         if run.process is None:
             # Default browser launches are external; treat them as alive while tracked.
             return True
@@ -298,18 +360,244 @@ class BrowserRunManager:
         num = match.group(2)
         return f"{season} {num}"
 
-    def _auto_start_track_in_window(self, *, driver, track: str, timeout_s: float = 16.0) -> bool:
+    @staticmethod
+    def _with_ga_auto_start(url: str, enabled: bool) -> str:
+        try:
+            parsed = urllib.parse.urlsplit(url)
+            query = urllib.parse.parse_qsl(parsed.query, keep_blank_values=True)
+            updated: list[tuple[str, str]] = []
+            replaced = False
+            for key, value in query:
+                if key == "gaAutoStart":
+                    updated.append((key, "1" if enabled else "0"))
+                    replaced = True
+                else:
+                    updated.append((key, value))
+            if not replaced:
+                updated.append(("gaAutoStart", "1" if enabled else "0"))
+            next_query = urllib.parse.urlencode(updated)
+            return urllib.parse.urlunsplit(
+                (parsed.scheme, parsed.netloc, parsed.path, next_query, parsed.fragment)
+            )
+        except Exception:
+            return url
+
+    def _bridge_snapshot(self, *, driver) -> dict[str, object] | None:
+        if driver is None:
+            return None
+        try:
+            result = driver.execute_script(
+                """
+                return (function(){
+                  function readRunId() {
+                    try {
+                      if (window.__polytrackGaRunId) {
+                        var marker = String(window.__polytrackGaRunId).replace(/[^A-Za-z0-9_-]/g, "").slice(0, 40);
+                        if (marker) {
+                          return marker;
+                        }
+                      }
+                      var params = new URLSearchParams(window.location.search || "");
+                      var raw = params.get("gaRunId");
+                      if (raw) {
+                        var normalized = String(raw).replace(/[^A-Za-z0-9_-]/g, "").slice(0, 40);
+                        if (normalized) {
+                          return normalized;
+                        }
+                      }
+                    } catch (err) {}
+                    return "run1";
+                  }
+
+                  function parseJson(raw) {
+                    if (!raw) {
+                      return null;
+                    }
+                    try {
+                      return JSON.parse(raw);
+                    } catch (err) {
+                      return null;
+                    }
+                  }
+
+                  var runId = readRunId();
+                  var telemetryChannelName = "polytrack_ga_telemetry_v1_" + runId;
+                  var controlChannelName = "polytrack_ga_control_v1_" + runId;
+                  var storageKey = "polytrack_ga_telemetry_latest_v1_" + runId;
+                  var errorKey = "polytrack_ga_telemetry_error_v1_" + runId;
+                  var listenerKey = "polytrack_ga_telemetry_listener_v1_" + runId;
+                  var ping = {
+                    type: "listener-ping",
+                    sentAt: Date.now(),
+                    source: "python-ga-autostart-check",
+                  };
+                  var ensureControl = {
+                    type: "ensure-control",
+                    sentAt: Date.now(),
+                    source: "python-ga-autostart-check",
+                  };
+
+                  try {
+                    localStorage.setItem(listenerKey, String(Date.now()));
+                  } catch (err) {}
+
+                  var channels = [];
+                  try {
+                    var telemetryChannel = new BroadcastChannel(telemetryChannelName);
+                    channels.push(telemetryChannel);
+                    telemetryChannel.postMessage(ping);
+                    telemetryChannel.postMessage(ensureControl);
+                  } catch (err) {}
+                  try {
+                    var controlChannel = new BroadcastChannel(controlChannelName);
+                    channels.push(controlChannel);
+                    controlChannel.postMessage(ping);
+                    controlChannel.postMessage(ensureControl);
+                  } catch (err) {}
+                  for (var i = 0; i < channels.length; i += 1) {
+                    try {
+                      channels[i].close();
+                    } catch (err) {}
+                  }
+
+                  var payload = null;
+                  var payloadSeq = null;
+                  try {
+                    var raw = localStorage.getItem(storageKey);
+                    var parsed = parseJson(raw);
+                    if (parsed && typeof parsed === "object") {
+                      payload = parsed.message && typeof parsed.message === "object" ? parsed.message : null;
+                      payloadSeq = Number(parsed.seq || 0) || 0;
+                    }
+                  } catch (err) {}
+
+                  var errPayload = null;
+                  try {
+                    errPayload = parseJson(localStorage.getItem(errorKey));
+                  } catch (err) {
+                    errPayload = null;
+                  }
+
+                  var carCount = null;
+                  if (payload && Array.isArray(payload.cars)) {
+                    carCount = payload.cars.length;
+                  }
+
+                  var uiButtons = [];
+                  try {
+                    var btns = Array.prototype.slice.call(document.querySelectorAll("button")).slice(0, 16);
+                    for (var bi = 0; bi < btns.length; bi += 1) {
+                      var text = String(btns[bi] && btns[bi].textContent ? btns[bi].textContent : "")
+                        .replace(/\s+/g, " ")
+                        .trim()
+                        .toLowerCase();
+                      if (text && uiButtons.indexOf(text) < 0) {
+                        uiButtons.push(text);
+                      }
+                    }
+                  } catch (err) {}
+
+                  var hasWatchExit = uiButtons.indexOf("watch") >= 0 && uiButtons.indexOf("exit") >= 0;
+                  var hasOfficialTracks = false;
+                  for (var uii = 0; uii < uiButtons.length; uii += 1) {
+                    if (uiButtons[uii].indexOf("official tracks") >= 0) {
+                      hasOfficialTracks = true;
+                      break;
+                    }
+                  }
+                  var hasPlay = uiButtons.indexOf("play") >= 0;
+                  var controlReady = !!(payload && payload.controlReady);
+                  var controlCarId = payload && typeof payload.controlCarId === "number" ? Number(payload.controlCarId) : null;
+                  var selectedCarId = payload && typeof payload.selectedCarId === "number" ? Number(payload.selectedCarId) : null;
+
+                  return {
+                    runId: runId,
+                    bridgeLoaded: !!window.__polytrackGaTelemetryBridgeLoaded,
+                    seq: payloadSeq,
+                    messageType: payload && payload.type ? String(payload.type) : null,
+                    messageActive: !!(payload && payload.active),
+                    messageReason: payload && payload.reason ? String(payload.reason) : null,
+                    cars: carCount,
+                    sentAt: payload && payload.sentAt ? Number(payload.sentAt) : null,
+                    controlReady: controlReady,
+                    controlCarId: controlCarId,
+                    selectedCarId: selectedCarId,
+                    uiButtons: uiButtons.slice(0, 10),
+                    uiHasWatchExit: hasWatchExit,
+                    uiHasOfficialTracks: hasOfficialTracks,
+                    uiHasPlay: hasPlay,
+                    errorStage: errPayload && errPayload.stage ? String(errPayload.stage) : null,
+                    errorMessage: errPayload && errPayload.message ? String(errPayload.message) : null,
+                    url: String((window && window.location && window.location.href) || ""),
+                    visibility: (document && document.visibilityState) ? String(document.visibilityState) : "unknown",
+                  };
+                })();
+                """
+            )
+        except Exception:
+            return None
+        return result if isinstance(result, dict) else None
+
+    def _wait_for_bridge_active_map(self, *, driver, timeout_s: float) -> tuple[bool, dict[str, object] | None]:
+        if driver is None:
+            return False, None
+        end = time.time() + max(0.4, float(timeout_s))
+        last: dict[str, object] | None = None
+        while time.time() < end:
+            snapshot = self._bridge_snapshot(driver=driver)
+            if isinstance(snapshot, dict):
+                last = snapshot
+                msg_type = str(snapshot.get("messageType") or "")
+                active = bool(snapshot.get("messageActive", False))
+                cars_raw = snapshot.get("cars")
+                cars = int(cars_raw) if isinstance(cars_raw, (int, float)) else 0
+                reason = str(snapshot.get("messageReason") or "")
+                control_ready = bool(snapshot.get("controlReady", False))
+                ui_watch_exit = bool(snapshot.get("uiHasWatchExit", False))
+                ui_official_tracks = bool(snapshot.get("uiHasOfficialTracks", False))
+                ui_has_play = bool(snapshot.get("uiHasPlay", False))
+                if (
+                    msg_type == "telemetry"
+                    and active
+                    and cars > 0
+                    and control_ready
+                    and not ui_watch_exit
+                    and not ui_official_tracks
+                ):
+                    return True, snapshot
+                if (
+                    msg_type == "status"
+                    and active
+                    and reason in {"map-opened", "map-active"}
+                    and control_ready
+                    and not ui_watch_exit
+                    and not ui_official_tracks
+                    and not ui_has_play
+                ):
+                    return True, snapshot
+            time.sleep(0.22)
+        return False, last
+
+    def _auto_start_track_in_window(
+        self,
+        *,
+        driver,
+        track: str,
+        timeout_s: float = 16.0,
+        run_id: str | None = None,
+    ) -> bool:
         if driver is None:
             return False
-        if WebDriverWait is None or EC is None or By is None:
-            return False
 
+        run_tag = run_id or "window"
         track_label = self._track_button_label(track)
         if not track_label:
-            self.logger(f"Auto-start skipped: unsupported track format '{track}'")
+            self.logger(f"{run_tag}: auto-start skipped: unsupported track format '{track}'")
             return False
 
-        def click(xpath: str, timeout: float) -> bool:
+        def click_xpath(xpath: str, timeout: float) -> bool:
+            if WebDriverWait is None or EC is None or By is None:
+                return False
             try:
                 WebDriverWait(driver, timeout).until(
                     EC.element_to_be_clickable((By.XPATH, xpath))
@@ -318,45 +606,437 @@ class BrowserRunManager:
             except Exception:
                 return False
 
-        def map_started(timeout: float) -> bool:
+        def send_escape() -> bool:
+            sent = False
+            if By is not None and Keys is not None:
+                try:
+                    body = driver.find_element(By.TAG_NAME, "body")
+                    body.send_keys(Keys.ESCAPE)
+                    sent = True
+                except Exception:
+                    pass
             try:
-                WebDriverWait(driver, timeout).until(
-                    EC.presence_of_element_located((By.XPATH, "//button[normalize-space()='Exit']"))
+                driver.execute_script(
+                    """
+                    (function(){
+                      var evInit = {
+                        key: "Escape",
+                        code: "Escape",
+                        keyCode: 27,
+                        which: 27,
+                        bubbles: true,
+                        cancelable: true,
+                      };
+                      window.dispatchEvent(new KeyboardEvent("keydown", evInit));
+                      window.dispatchEvent(new KeyboardEvent("keyup", evInit));
+                    })();
+                    """
                 )
-                return True
+                sent = True
             except Exception:
-                return False
+                pass
+            if not sent and ActionChains is not None and Keys is not None:
+                try:
+                    ActionChains(driver).send_keys(Keys.ESCAPE).perform()
+                    sent = True
+                except Exception:
+                    pass
+            return sent
 
-        main_menu_timeout = max(1.5, min(timeout_s, 5.5))
-        tracks_timeout = max(1.2, min(timeout_s, 3.0))
-        choose_track_timeout = max(2.0, min(timeout_s, 4.5))
-        play_timeout = max(2.0, min(timeout_s, 4.0))
-        map_started_timeout = max(1.5, min(timeout_s, 3.2))
+        def step_click(*, prefer_exit: bool = False) -> tuple[list[str], dict[str, object] | None]:
+            try:
+                result = driver.execute_script(
+                    """
+                    return (function(trackLabel, preferExit){
+                      function norm(value) {
+                        return String(value || "")
+                          .toLowerCase()
+                          .replace(/\\s+/g, " ")
+                          .trim();
+                      }
+                      function visible(el) {
+                        if (!el || !el.isConnected) {
+                          return false;
+                        }
+                        var style = window.getComputedStyle(el);
+                        if (!style || style.display === "none" || style.visibility === "hidden") {
+                          return false;
+                        }
+                        var rect = el.getBoundingClientRect();
+                        return rect.width > 1 && rect.height > 1;
+                      }
+                      function allCandidates() {
+                        var selectors = [
+                          "button",
+                          "[role='button']",
+                          ".button",
+                          "a[role='button']",
+                          "div[role='button']",
+                        ];
+                        var seen = [];
+                        var out = [];
+                        for (var s = 0; s < selectors.length; s += 1) {
+                          var nodes = Array.prototype.slice.call(document.querySelectorAll(selectors[s]));
+                          for (var n = 0; n < nodes.length; n += 1) {
+                            var node = nodes[n];
+                            if (!node || seen.indexOf(node) >= 0) {
+                              continue;
+                            }
+                            seen.push(node);
+                            out.push(node);
+                          }
+                        }
+                        return out;
+                      }
 
-        for attempt in range(1, 3):
-            # If map is already active in this window, done.
-            if map_started(min(1.0, map_started_timeout)):
+                      function clickFirst(predicate, candidates) {
+                        for (var i = 0; i < candidates.length; i += 1) {
+                          var element = candidates[i];
+                          if (!visible(element)) {
+                            continue;
+                          }
+                          var text = norm(element.textContent || "");
+                          if (!text) {
+                            continue;
+                          }
+                          if (!predicate(text, element)) {
+                            continue;
+                          }
+                          try {
+                            element.click();
+                            return text;
+                          } catch (err) {}
+                        }
+                        return null;
+                      }
+
+                      var actions = [];
+                      var target = norm(trackLabel);
+                      var candidates = allCandidates();
+                      var uiTexts = [];
+                      for (var c = 0; c < candidates.length; c += 1) {
+                        var t = norm(candidates[c] && candidates[c].textContent);
+                        if (t && uiTexts.indexOf(t) < 0) {
+                          uiTexts.push(t);
+                        }
+                      }
+                      var leaderboardButtons = [];
+                      for (var lb = 0; lb < candidates.length; lb += 1) {
+                        var candidate = candidates[lb];
+                        if (!visible(candidate)) {
+                          continue;
+                        }
+                        var clsName = norm(candidate.className || "");
+                        if (clsName.indexOf("button main") >= 0) {
+                          leaderboardButtons.push(candidate);
+                        }
+                      }
+                      var selectedOpponents = 0;
+                      var opponentSelectionChanged = false;
+                      for (var so = 0; so < leaderboardButtons.length; so += 1) {
+                        if (norm(leaderboardButtons[so].className || "").indexOf("selected") >= 0) {
+                          selectedOpponents += 1;
+                        }
+                      }
+                      if (leaderboardButtons.length > 0 && selectedOpponents < 3) {
+                        for (var pick = 0; pick < leaderboardButtons.length && selectedOpponents < 3; pick += 1) {
+                          var entry = leaderboardButtons[pick];
+                          if (norm(entry.className || "").indexOf("selected") >= 0) {
+                            continue;
+                          }
+                          try {
+                            entry.click();
+                            selectedOpponents += 1;
+                            opponentSelectionChanged = true;
+                            actions.push("opponent-select:" + String(selectedOpponents));
+                          } catch (err) {}
+                        }
+                      }
+                      var hasWatchButton = false;
+                      var hasPlayButton = false;
+                      for (var wp = 0; wp < candidates.length; wp += 1) {
+                        var watchCandidate = candidates[wp];
+                        if (!visible(watchCandidate)) {
+                          continue;
+                        }
+                        var watchText = norm(watchCandidate.textContent || "");
+                        var watchClass = norm(watchCandidate.className || "");
+                        if (watchClass.indexOf("button watch") >= 0) {
+                          hasWatchButton = true;
+                        }
+                        if (watchText === "play" && watchClass.indexOf("button play") >= 0) {
+                          hasPlayButton = true;
+                        }
+                      }
+                      var canPressPlay = !(leaderboardButtons.length > 0 && selectedOpponents <= 0);
+                      if (opponentSelectionChanged) {
+                        // Let selection state settle for one cycle before pressing play.
+                        canPressPlay = false;
+                      }
+                      if (hasWatchButton && hasPlayButton && leaderboardButtons.length === 0) {
+                        // Track detail/replay UI is still initializing opponents; avoid triggering replay too early.
+                        canPressPlay = false;
+                      }
+                      if (preferExit) {
+                        var exitAction = clickFirst(function(text) {
+                          return text === "exit" || text === "back" || text === "quit";
+                        }, candidates);
+                        if (exitAction) {
+                          actions.push("exit:" + exitAction);
+                        }
+                      }
+
+                      var modalAction = clickFirst(function(text) {
+                        return (
+                          text === "continue" ||
+                          text === "ok" ||
+                          text === "okay" ||
+                          text === "got it" ||
+                          text === "close" ||
+                          text === "dismiss" ||
+                          text === "resume"
+                        );
+                      }, candidates);
+                      if (modalAction) {
+                        actions.push("modal:" + modalAction);
+                      }
+
+                      var official = clickFirst(function(text) {
+                        return text.indexOf("official tracks") >= 0;
+                      }, candidates);
+                      if (official) {
+                        actions.push("official:" + official);
+                      }
+
+                      var trackPick = clickFirst(function(text) {
+                        return text === target || text.indexOf(target) >= 0;
+                      }, candidates);
+                      if (trackPick) {
+                        actions.push("track:" + trackPick);
+                      }
+
+                      var classPlay = canPressPlay
+                        ? clickFirst(function(text, button) {
+                            var cls = norm(button.className || "");
+                            return text === "play" && cls.indexOf("play") >= 0;
+                          }, candidates)
+                        : null;
+                      if (classPlay) {
+                        actions.push("play-class:" + classPlay);
+                      }
+
+                      var playMain = canPressPlay
+                        ? clickFirst(function(text) {
+                            return text === "play";
+                          }, candidates)
+                        : null;
+                      if (playMain) {
+                        actions.push("play-main:" + playMain);
+                      }
+
+                      return {
+                        actions: actions,
+                        ui: {
+                          buttonTexts: uiTexts.slice(0, 18),
+                          count: uiTexts.length,
+                          opponentsVisible: leaderboardButtons.length,
+                          opponentsSelected: selectedOpponents,
+                          opponentSelectionChanged: opponentSelectionChanged,
+                          hasWatchButton: hasWatchButton,
+                          hasPlayButton: hasPlayButton,
+                        },
+                      };
+                    })(arguments[0]);
+                    """,
+                    track_label,
+                    bool(prefer_exit),
+                )
+            except Exception:
+                return [], None
+
+            if isinstance(result, dict):
+                raw_actions = result.get("actions")
+                raw_ui = result.get("ui")
+                actions: list[str] = []
+                if isinstance(raw_actions, list):
+                    actions = [str(item) for item in raw_actions[:10]]
+                ui_info: dict[str, object] | None = raw_ui if isinstance(raw_ui, dict) else None
+                return actions, ui_info
+            if isinstance(result, list):
+                return [str(item) for item in result[:10]], None
+            return [], None
+
+        overall_timeout = max(12.0, min(48.0, float(timeout_s) * 2.6))
+        bridge_ready, _ = self._wait_for_bridge_active_map(driver=driver, timeout_s=1.2)
+        if bridge_ready:
+            return True
+
+        deadline = time.time() + overall_timeout
+        last_snapshot: dict[str, object] | None = None
+        last_actions: list[str] = []
+        last_ui: dict[str, object] | None = None
+        cycle = 0
+        watch_exit_cycles = 0
+        last_escape_at = 0.0
+        while time.time() < deadline:
+            cycle += 1
+            ok, snapshot = self._wait_for_bridge_active_map(driver=driver, timeout_s=0.9)
+            if snapshot is not None:
+                last_snapshot = snapshot
+            if ok:
                 return True
 
-            # If we are already on track detail page, this starts immediately.
-            if click("//button[contains(@class,'play') and normalize-space()='Play']", play_timeout):
-                if map_started(map_started_timeout):
-                    return True
+            ui_texts: list[str] = []
+            if isinstance(last_ui, dict):
+                maybe = last_ui.get("buttonTexts")
+                if isinstance(maybe, list):
+                    ui_texts = [str(item).strip().lower() for item in maybe if str(item).strip()]
+            prior_watch_exit = ("watch" in ui_texts) and ("exit" in ui_texts)
 
-            # Open track browser from main menu if needed.
-            click("//button[normalize-space()='Play']", main_menu_timeout)
-            click("//button[contains(.,'Official tracks') or contains(.,'Official Tracks')]", tracks_timeout)
+            # In-page click path first so play gating is based on current DOM, not stale state.
+            clicked = False
+            actions, ui = step_click(prefer_exit=(prior_watch_exit and watch_exit_cycles >= 6))
+            if actions:
+                last_actions.extend(actions[-6:])
+                clicked = True
+            if isinstance(ui, dict):
+                last_ui = ui
 
-            # Select requested official track and start.
-            clicked_track = click(f"//button[contains(.,'{track_label}')]", choose_track_timeout)
-            clicked_play = click("//button[contains(@class,'play') and normalize-space()='Play']", play_timeout)
+            ui_texts = []
+            opponents_visible = 0
+            opponents_selected = 0
+            opponent_selection_changed = False
+            has_watch_button = False
+            has_play_button = False
+            if isinstance(last_ui, dict):
+                maybe = last_ui.get("buttonTexts")
+                if isinstance(maybe, list):
+                    ui_texts = [str(item).strip().lower() for item in maybe if str(item).strip()]
+                ov = last_ui.get("opponentsVisible")
+                os = last_ui.get("opponentsSelected")
+                osc = last_ui.get("opponentSelectionChanged")
+                hwb = last_ui.get("hasWatchButton")
+                hpb = last_ui.get("hasPlayButton")
+                if isinstance(ov, (int, float)):
+                    opponents_visible = max(0, int(ov))
+                if isinstance(os, (int, float)):
+                    opponents_selected = max(0, int(os))
+                if isinstance(osc, bool):
+                    opponent_selection_changed = osc
+                if isinstance(hwb, bool):
+                    has_watch_button = hwb
+                if isinstance(hpb, bool):
+                    has_play_button = hpb
 
-            if (clicked_track or clicked_play) and map_started(map_started_timeout):
-                return True
+            has_watch_exit = ("watch" in ui_texts) and ("exit" in ui_texts)
+            watch_exit_cycles = (watch_exit_cycles + 1) if has_watch_exit else 0
 
-            time.sleep(0.35 * attempt)
+            allow_play_clicks = bool(last_ui is not None) and not (
+                opponents_visible > 0 and opponents_selected <= 0
+            )
+            if opponent_selection_changed:
+                allow_play_clicks = False
+            if has_watch_button and has_play_button and opponents_visible <= 0:
+                allow_play_clicks = False
+            if has_watch_exit:
+                allow_play_clicks = False
 
-        self.logger("Auto-start failed in one window: unable to reach active map state")
+            # Selenium assists navigation/recovery only. Play clicks are handled by the gated in-page path.
+            if has_watch_exit and watch_exit_cycles >= 4:
+                if click_xpath("//button[normalize-space()='Exit' or normalize-space()='Back' or normalize-space()='Quit']", 0.26):
+                    clicked = True
+                    last_actions.append("selenium:exit-or-back")
+
+            if not has_watch_exit:
+                if click_xpath("//button[contains(.,'Official tracks') or contains(.,'Official Tracks')]", 0.24):
+                    clicked = True
+                    last_actions.append("selenium:official-tracks")
+                if click_xpath(f"//button[contains(normalize-space(.),'{track_label}')]", 0.24):
+                    clicked = True
+                    last_actions.append(f"selenium:track:{track_label}")
+                is_home_play_only = ("play" in ui_texts) and ("official tracks" not in ui_texts)
+                if is_home_play_only and allow_play_clicks and click_xpath("//button[normalize-space()='Play']", 0.22):
+                    clicked = True
+                    last_actions.append("selenium:play-home")
+
+            if has_watch_exit and watch_exit_cycles >= 10 and (time.time() - last_escape_at) >= 2.0:
+                if send_escape():
+                    clicked = True
+                    last_escape_at = time.time()
+                    last_actions.append("key:escape")
+
+            if len(last_actions) > 10:
+                last_actions = last_actions[-10:]
+
+            if cycle % 8 == 0:
+                ui_hint = "-"
+                if ui_texts:
+                    ui_hint = ",".join(ui_texts[:6])
+                opp_hint = ""
+                if isinstance(last_ui, dict):
+                    ov = last_ui.get("opponentsVisible")
+                    os = last_ui.get("opponentsSelected")
+                    if isinstance(ov, (int, float)) and isinstance(os, (int, float)):
+                        opp_hint = f" opponents={int(os)}/{int(ov)}"
+                if last_actions:
+                    self.logger(f"{run_tag}: auto-start progress actions={last_actions} ui={ui_hint}{opp_hint}")
+                elif ui_texts:
+                    self.logger(f"{run_tag}: auto-start waiting ui={ui_hint}{opp_hint}")
+
+            time.sleep(0.38 if clicked else 0.62)
+
+        ok, snapshot = self._wait_for_bridge_active_map(driver=driver, timeout_s=2.0)
+        if snapshot is not None:
+            last_snapshot = snapshot
+        if ok:
+            return True
+
+        if isinstance(last_snapshot, dict):
+            ui_diag: dict[str, object] | None = None
+            try:
+                raw_diag = driver.execute_script(
+                    """
+                    return (function(){
+                      function norm(v){ return String(v||'').replace(/\\s+/g,' ').trim(); }
+                      var buttons = Array.prototype.slice.call(document.querySelectorAll('button')).slice(0, 16);
+                      var buttonTexts = buttons
+                        .map(function(b){ return norm(b.textContent); })
+                        .filter(function(t){ return t.length > 0; });
+                      var roleButtons = Array.prototype.slice.call(document.querySelectorAll('[role=\"button\"]')).slice(0, 16);
+                      var roleTexts = roleButtons
+                        .map(function(b){ return norm(b.textContent); })
+                        .filter(function(t){ return t.length > 0; });
+                      return {
+                        buttonCount: document.querySelectorAll('button').length,
+                        roleButtonCount: document.querySelectorAll('[role=\"button\"]').length,
+                        buttonTexts: buttonTexts.slice(0, 10),
+                        roleTexts: roleTexts.slice(0, 10),
+                        title: String(document.title || ''),
+                      };
+                    })();
+                    """
+                )
+                if isinstance(raw_diag, dict):
+                    ui_diag = raw_diag
+            except Exception:
+                ui_diag = None
+            self.logger(
+                f"{run_tag}: auto-start failed for {track}; "
+                f"bridgeLoaded={bool(last_snapshot.get('bridgeLoaded'))} "
+                f"msgType={last_snapshot.get('messageType')} "
+                f"active={bool(last_snapshot.get('messageActive'))} "
+                f"cars={last_snapshot.get('cars')} "
+                f"controlReady={bool(last_snapshot.get('controlReady'))} "
+                f"controlCarId={last_snapshot.get('controlCarId')} "
+                f"selectedCarId={last_snapshot.get('selectedCarId')} "
+                f"reason={last_snapshot.get('messageReason')} "
+                f"error={last_snapshot.get('errorStage') or '-'} "
+                f"actions={last_actions or '-'} "
+                f"watchExitCycles={watch_exit_cycles} "
+                f"ui={ui_diag or last_ui or '-'}"
+            )
+        else:
+            self.logger(f"{run_tag}: auto-start failed for {track}: unable to confirm active map telemetry")
         return False
 
     def _inject_browser_instructions(self, *, driver, track: str) -> bool:
@@ -397,7 +1077,7 @@ class BrowserRunManager:
                       + '<div>Track: <b>' + String(track || 'summer1') + '</b></div>'
                       + '<div>1. This window auto-loads the selected map.</div>'
                       + '<div>2. Use desktop app -> <b>Trainer</b> tab to start/stop training.</div>'
-                      + '<div>3. Use <b>Pause + Show Best</b> to pause trainer and return here.</div>'
+                      + '<div>3. Use <b>Pause + Show Best</b> to pause trainer and replay the current best policy live.</div>'
                       + '<div>4. In-game: press <b>Esc</b> for menu, use <b>Exit</b> to leave run.</div>';
                   }
                 })(arguments[0]);
@@ -442,7 +1122,14 @@ class BrowserRunManager:
 
         return self.pick_main_run_id()
 
-    def focus_and_prepare_run(self, *, run_id: str, track: str, show_instructions: bool = True) -> bool:
+    def focus_and_prepare_run(
+        self,
+        *,
+        run_id: str,
+        track: str,
+        show_instructions: bool = True,
+        focus_window: bool = True,
+    ) -> bool:
         run = self.runs.get(run_id)
         if run is None:
             return False
@@ -454,21 +1141,37 @@ class BrowserRunManager:
                     driver.switch_to.window(run.window_handle)
             except Exception:
                 pass
-            try:
-                driver.execute_script("window.focus();")
-            except Exception:
-                pass
+            if focus_window:
+                try:
+                    driver.execute_script("window.focus();")
+                except Exception:
+                    pass
 
-            self._auto_start_track_in_window(driver=driver, track=track, timeout_s=22.0)
+            started = self._auto_start_track_in_window(
+                driver=driver,
+                track=track,
+                timeout_s=22.0,
+                run_id=run_id,
+            )
             if show_instructions:
                 self._inject_browser_instructions(driver=driver, track=track)
+            if started:
+                self._set_run_state(
+                    run_id,
+                    progress_pct=100.0,
+                    status="focused",
+                    detail=f"Run ready on {track}",
+                )
+                return True
+
             self._set_run_state(
                 run_id,
-                progress_pct=100.0,
-                status="focused",
-                detail=f"Main window focused on {track}",
+                progress_pct=72.0,
+                status="manual",
+                detail=f"Could not confirm active {track} map",
             )
-            return True
+            self.logger(f"{run_id}: focus/prepare did not confirm active map telemetry")
+            return False
 
         # Fallback for non-Selenium launches: open the URL again as best effort.
         try:
@@ -478,6 +1181,1094 @@ class BrowserRunManager:
         except Exception:
             return False
 
+    def _driver_for_run(self, run_id: str):
+        run = self.runs.get(run_id)
+        if run is None:
+            return None
+        driver = self.selenium_drivers.get(run_id)
+        if driver is None:
+            return None
+        try:
+            if run.window_handle:
+                driver.switch_to.window(run.window_handle)
+        except Exception:
+            pass
+        return driver
+
+    def _ensure_live_policy_helper(self, *, driver, track: str, penalties: dict[str, float]) -> bool:
+        if driver is None:
+            return False
+
+        try:
+            result = driver.execute_script(
+                """
+                return (function(trackName, penalties){
+                  function safeNumber(value, fallback) {
+                    var n = Number(value);
+                    return Number.isFinite(n) ? n : fallback;
+                  }
+                  function clamp(value, minValue, maxValue) {
+                    var n = Number(value);
+                    if (!Number.isFinite(n)) {
+                      return minValue;
+                    }
+                    if (n < minValue) {
+                      return minValue;
+                    }
+                    if (n > maxValue) {
+                      return maxValue;
+                    }
+                    return n;
+                  }
+                  function readRunId() {
+                    try {
+                      if (window.__polytrackGaRunId) {
+                        var fromMarker = String(window.__polytrackGaRunId).replace(/[^A-Za-z0-9_-]/g, "").slice(0, 40);
+                        if (fromMarker) {
+                          return fromMarker;
+                        }
+                      }
+                      var params = new URLSearchParams(window.location.search);
+                      var raw = params.get("gaRunId");
+                      if (raw) {
+                        var norm = String(raw).replace(/[^A-Za-z0-9_-]/g, "").slice(0, 40);
+                        if (norm) {
+                          return norm;
+                        }
+                      }
+                    } catch (err) {}
+                    return "run1";
+                  }
+
+                  var existing = window.__pyGaLiveHelper;
+                  if (existing && existing.version === 4 && typeof existing.configure === "function") {
+                    existing.configure(trackName, penalties);
+                    return { ok: true, reused: true, runId: existing.runId || "run1" };
+                  }
+
+                  var runId = readRunId();
+                  var telemetryChannelName = "polytrack_ga_telemetry_v1_" + runId;
+                  var controlChannelName = "polytrack_ga_control_v1_" + runId;
+                  var storageKey = "polytrack_ga_telemetry_latest_v1_" + runId;
+                  var listenerKey = "polytrack_ga_telemetry_listener_v1_" + runId;
+
+                  var telemetryChannel = null;
+                  var controlChannel = null;
+                  try {
+                    telemetryChannel = new BroadcastChannel(telemetryChannelName);
+                  } catch (err) {
+                    telemetryChannel = null;
+                  }
+                  try {
+                    controlChannel = new BroadcastChannel(controlChannelName);
+                  } catch (err) {
+                    controlChannel = null;
+                  }
+
+                  var FEATURE_COUNT = 12;
+                  var OUTPUT_COUNT = 5;
+                  var GENOME_SIZE = OUTPUT_COUNT * (FEATURE_COUNT + 1);
+                  var profileDefault = {
+                    type: "set-telemetry-profile",
+                    detailLevel: "full",
+                    emitIntervalMs: 250,
+                    controlMinIntervalMs: 30,
+                    source: "python-ga-live",
+                  };
+
+                  var latestTelemetry = null;
+                  var lastSeenStorageSeq = 0;
+                  var playTimer = null;
+                  var playLastFrame = -1;
+                  var playbackState = {
+                    active: false,
+                    genome: null,
+                    scale: 1.0,
+                  };
+
+                  var settings = {
+                    trackProfile: "summer1",
+                    fallY: -5.2,
+                    hardFailY: -12.0,
+                    fallEventPenalty: 52000,
+                    fallFramePenalty: 4600,
+                    fallDepthPenalty: 14000,
+                    resetFramePenalty: 900,
+                    stallFramePenalty: 24,
+                    hardFailPenalty: 700000,
+                    offTrackAbortFrames: 180,
+                  };
+
+                  function configure(track, nextPenalties) {
+                    var normalizedTrack = String(track || "summer1").toLowerCase();
+                    settings.trackProfile = normalizedTrack;
+                    settings.fallY = normalizedTrack === "summer1" ? -5.2 : -4.0;
+                    settings.hardFailY = normalizedTrack === "summer1" ? -12.0 : -9.0;
+                    if (nextPenalties && typeof nextPenalties === "object") {
+                      settings.fallEventPenalty = clamp(
+                        safeNumber(nextPenalties.fall_event_penalty, settings.fallEventPenalty),
+                        0,
+                        2000000
+                      );
+                      settings.fallFramePenalty = clamp(
+                        safeNumber(nextPenalties.fall_frame_penalty, settings.fallFramePenalty),
+                        0,
+                        2000000
+                      );
+                      settings.fallDepthPenalty = clamp(
+                        safeNumber(nextPenalties.fall_depth_penalty, settings.fallDepthPenalty),
+                        0,
+                        2000000
+                      );
+                      settings.resetFramePenalty = clamp(
+                        safeNumber(nextPenalties.reset_frame_penalty, settings.resetFramePenalty),
+                        0,
+                        2000000
+                      );
+                      settings.stallFramePenalty = clamp(
+                        safeNumber(nextPenalties.stall_frame_penalty, settings.stallFramePenalty),
+                        0,
+                        2000000
+                      );
+                      settings.hardFailPenalty = clamp(
+                        safeNumber(nextPenalties.hard_fail_penalty, settings.hardFailPenalty),
+                        0,
+                        2000000
+                      );
+                    }
+                  }
+
+                  function handleBridgeMessage(data) {
+                    if (!data || typeof data !== "object") {
+                      return;
+                    }
+                    if (data.type === "telemetry") {
+                      latestTelemetry = data;
+                    } else if (data.type === "status" && !data.active) {
+                      // Keep previous telemetry snapshot until a new active one arrives.
+                    }
+                  }
+
+                  if (telemetryChannel) {
+                    telemetryChannel.onmessage = function(event) {
+                      handleBridgeMessage(event && event.data);
+                    };
+                  }
+                  if (controlChannel) {
+                    controlChannel.onmessage = function(event) {
+                      handleBridgeMessage(event && event.data);
+                    };
+                  }
+
+                  function readStorageSnapshot() {
+                    var raw = null;
+                    try {
+                      raw = localStorage.getItem(storageKey);
+                    } catch (err) {
+                      return;
+                    }
+                    if (!raw) {
+                      return;
+                    }
+                    var parsed = null;
+                    try {
+                      parsed = JSON.parse(raw);
+                    } catch (err) {
+                      return;
+                    }
+                    if (!parsed || typeof parsed !== "object") {
+                      return;
+                    }
+                    var seq = safeNumber(parsed.seq, 0);
+                    if (seq <= lastSeenStorageSeq) {
+                      return;
+                    }
+                    lastSeenStorageSeq = seq;
+                    if (parsed.message && typeof parsed.message === "object") {
+                      handleBridgeMessage(parsed.message);
+                    }
+                  }
+
+                  function sendListenerPing() {
+                    var now = Date.now();
+                    try {
+                      localStorage.setItem(listenerKey, String(now));
+                    } catch (err) {}
+                    if (telemetryChannel) {
+                      telemetryChannel.postMessage({
+                        type: "listener-ping",
+                        sentAt: now,
+                        source: "python-ga-live",
+                      });
+                    }
+                  }
+
+                  function sendControl(message) {
+                    if (!message || typeof message !== "object") {
+                      return;
+                    }
+                    if (controlChannel) {
+                      controlChannel.postMessage(message);
+                    }
+                    if (telemetryChannel) {
+                      telemetryChannel.postMessage(message);
+                    }
+                  }
+
+                  function requestEnsureControl() {
+                    sendControl({
+                      type: "ensure-control",
+                      source: "python-ga-live",
+                    });
+                  }
+
+                  function sendControlsState(controls, ttlMs) {
+                    sendControl({
+                      type: "set-controls",
+                      controls: controls,
+                      ttlMs: safeNumber(ttlMs, 180),
+                      source: "python-ga-live",
+                    });
+                  }
+
+                  function clearControls() {
+                    sendControl({
+                      type: "clear-controls",
+                      source: "python-ga-live",
+                    });
+                  }
+
+                  function pulseReset() {
+                    sendControl({
+                      type: "pulse-reset",
+                      ttlMs: 120,
+                      source: "python-ga-live",
+                    });
+                  }
+
+                  function setProfileForScale(timeScale) {
+                    var scale = clamp(safeNumber(timeScale, 1), 1, 30);
+                    var emitInterval = Math.max(16, Math.round(45 / Math.max(1, scale * 0.85)));
+                    var controlMin = Math.max(8, Math.round(20 / Math.max(1, scale * 0.7)));
+                    sendControl({
+                      type: "set-telemetry-profile",
+                      detailLevel: "compact",
+                      emitIntervalMs: emitInterval,
+                      controlMinIntervalMs: controlMin,
+                      source: "python-ga-live",
+                    });
+                  }
+
+                  function setDefaultProfile() {
+                    sendControl(profileDefault);
+                  }
+
+                  function sleep(ms) {
+                    return new Promise(function(resolve) {
+                      setTimeout(resolve, ms);
+                    });
+                  }
+
+                  function safe(v, fallback) {
+                    return typeof v === "number" && Number.isFinite(v) ? v : fallback;
+                  }
+
+                  function normalizeGenome(values) {
+                    var source = Array.isArray(values) ? values : [];
+                    var out = new Array(GENOME_SIZE);
+                    for (var i = 0; i < GENOME_SIZE; i += 1) {
+                      var value = safeNumber(source[i], 0);
+                      out[i] = clamp(value, -3, 3);
+                    }
+                    return out;
+                  }
+
+                  function extractFeatures(car) {
+                    var speedKmh = safe(car.speedKmh, 0);
+                    var planarSpeed = safe(car.derived && car.derived.planarSpeedPerFrame, 0);
+                    var checkpoint = safe(car.nextCheckpointIndex, 0);
+                    var yaw = safe(car.yawRad, 0);
+                    var contactCount = safe(car.wheels && car.wheels.contactCount, 0);
+                    var skidAvg = safe(car.wheels && car.wheels.skidAverage, 0);
+                    var suspLenAvg = safe(car.wheels && car.wheels.suspensionLengthAverage, 0);
+                    var suspVelAvg = safe(car.wheels && car.wheels.suspensionVelocityAverage, 0);
+                    var impulseSum = safe(car.collisions && car.collisions.impulseSum, 0);
+                    var airborne = car.derived && car.derived.airborne ? 1 : 0;
+                    var hasStarted = car.hasStarted ? 1 : 0;
+                    return [
+                      clamp(speedKmh / 320, -2, 2),
+                      clamp(planarSpeed / 3, -2, 2),
+                      clamp(checkpoint / 60, -2, 2),
+                      Math.sin(yaw),
+                      Math.cos(yaw),
+                      clamp(contactCount / 4, -2, 2),
+                      clamp(skidAvg, -2, 2),
+                      clamp(suspLenAvg, -2, 2),
+                      clamp(suspVelAvg, -2, 2),
+                      clamp(impulseSum / 40, -2, 2),
+                      airborne,
+                      hasStarted,
+                    ];
+                  }
+
+                  function policyControls(genome, car) {
+                    var features = extractFeatures(car);
+                    var stride = FEATURE_COUNT + 1;
+                    var outputs = [0, 0, 0, 0, 0];
+                    for (var o = 0; o < OUTPUT_COUNT; o += 1) {
+                      var base = o * stride;
+                      var sum = genome[base + FEATURE_COUNT];
+                      for (var f = 0; f < FEATURE_COUNT; f += 1) {
+                        sum += genome[base + f] * features[f];
+                      }
+                      outputs[o] = sum;
+                    }
+                    var rightScore = outputs[1];
+                    var leftScore = outputs[3];
+                    var right = rightScore > 0.2 && rightScore > leftScore + 0.02;
+                    var left = leftScore > 0.2 && leftScore > rightScore + 0.02;
+                    return {
+                      up: outputs[0] > 0,
+                      right: right,
+                      down: outputs[2] > 0.65,
+                      left: left,
+                      reset: outputs[4] > 1.6,
+                    };
+                  }
+
+                  function candidateMetrics() {
+                    return {
+                      frame: null,
+                      speed: 0,
+                      speedSamples: 0,
+                      speedSum: 0,
+                      avgSpeed: 0,
+                      maxSpeed: 0,
+                      maxCheckpoint: 0,
+                      finishFrame: null,
+                      collisionCost: 0,
+                      airborneFrames: 0,
+                      offTrackFrames: 0,
+                      fallEvents: 0,
+                      distanceTravelled: 0,
+                      maxDistanceFromStart: 0,
+                      startX: null,
+                      startZ: null,
+                      lastX: null,
+                      lastZ: null,
+                      minY: null,
+                      hardFail: false,
+                      resetFrames: 0,
+                      stallFrames: 0,
+                      wasOffTrack: false,
+                      startedSeen: false,
+                    };
+                  }
+
+                  function updateMetrics(metrics, car, controls) {
+                    var frame = safe(car.frames, -1);
+                    if (frame >= 0) {
+                      metrics.frame = frame;
+                    }
+
+                    var speed = safe(car.speedKmh, 0);
+                    metrics.speed = speed;
+                    metrics.speedSum += speed;
+                    metrics.speedSamples += 1;
+                    metrics.avgSpeed = metrics.speedSamples > 0 ? metrics.speedSum / metrics.speedSamples : 0;
+                    if (speed > metrics.maxSpeed) {
+                      metrics.maxSpeed = speed;
+                    }
+
+                    var checkpoint = safe(car.nextCheckpointIndex, 0);
+                    if (checkpoint > metrics.maxCheckpoint) {
+                      metrics.maxCheckpoint = checkpoint;
+                      metrics.stallFrames = 0;
+                    } else if (speed < 12) {
+                      metrics.stallFrames += 1;
+                    }
+
+                    if (car.finishFrames !== null && car.finishFrames !== undefined) {
+                      var finishFrame = safe(car.finishFrames, null);
+                      // Ignore stale finish markers unless checkpoint progress is near full lap.
+                      if (finishFrame !== null && checkpoint >= 108) {
+                        metrics.finishFrame = finishFrame;
+                      }
+                    }
+
+                    var impulse = safe(car.collisions && car.collisions.impulseSum, 0);
+                    if (impulse > 0) {
+                      metrics.collisionCost += impulse;
+                    }
+
+                    if (car.derived && car.derived.airborne) {
+                      metrics.airborneFrames += 1;
+                    }
+
+                    var positionY = safe(car.position && car.position.y, 0);
+                    var positionX = safe(car.position && car.position.x, 0);
+                    var positionZ = safe(car.position && car.position.z, 0);
+                    if (metrics.startX === null || metrics.startZ === null) {
+                      metrics.startX = positionX;
+                      metrics.startZ = positionZ;
+                    }
+                    if (metrics.lastX !== null && metrics.lastZ !== null) {
+                      var dx = positionX - metrics.lastX;
+                      var dz = positionZ - metrics.lastZ;
+                      var seg = Math.sqrt(dx * dx + dz * dz);
+                      if (Number.isFinite(seg) && seg > 0 && seg < 80) {
+                        metrics.distanceTravelled += seg;
+                      }
+                    }
+                    metrics.lastX = positionX;
+                    metrics.lastZ = positionZ;
+                    var fromStartDx = positionX - safe(metrics.startX, positionX);
+                    var fromStartDz = positionZ - safe(metrics.startZ, positionZ);
+                    var fromStart = Math.sqrt(fromStartDx * fromStartDx + fromStartDz * fromStartDz);
+                    if (Number.isFinite(fromStart) && fromStart > metrics.maxDistanceFromStart) {
+                      metrics.maxDistanceFromStart = fromStart;
+                    }
+                    if (metrics.minY === null || positionY < metrics.minY) {
+                      metrics.minY = positionY;
+                    }
+
+                    var isOffTrack = positionY < settings.fallY;
+                    if (isOffTrack) {
+                      metrics.offTrackFrames += 1;
+                      if (!metrics.wasOffTrack) {
+                        metrics.fallEvents += 1;
+                      }
+                      metrics.wasOffTrack = true;
+                    } else {
+                      metrics.wasOffTrack = false;
+                    }
+
+                    if (positionY < settings.hardFailY) {
+                      metrics.hardFail = true;
+                    }
+
+                    if (controls && controls.reset) {
+                      metrics.resetFrames += 1;
+                    }
+
+                    if (car.hasStarted) {
+                      metrics.startedSeen = true;
+                    }
+                  }
+
+                  function fitnessFromMetrics(metrics) {
+                    var score = 0;
+                    var checkpoint = Math.max(0, metrics.maxCheckpoint);
+                    score += checkpoint * 17000;
+                    score += Math.pow(checkpoint, 1.65) * 260;
+                    if (checkpoint >= 55) {
+                      score += (checkpoint - 55) * 3200;
+                    }
+                    score += metrics.distanceTravelled * 120;
+                    score += metrics.maxDistanceFromStart * 220;
+                    score += metrics.avgSpeed * 110;
+                    score += metrics.maxSpeed * 24;
+                    score -= metrics.collisionCost * 7.5;
+                    score -= metrics.airborneFrames * 1.2;
+                    score -= metrics.offTrackFrames * settings.fallFramePenalty;
+                    score -= metrics.fallEvents * settings.fallEventPenalty;
+                    score -= metrics.resetFrames * settings.resetFramePenalty;
+                    score -= metrics.stallFrames * settings.stallFramePenalty;
+                    if (metrics.startedSeen) {
+                      score += 800;
+                    }
+                    if (metrics.finishFrame !== null) {
+                      score += 350000;
+                      score -= metrics.finishFrame * 70;
+                    }
+                    if (metrics.minY !== null && metrics.minY < settings.fallY) {
+                      score -= (settings.fallY - metrics.minY) * settings.fallDepthPenalty;
+                    }
+                    if (metrics.hardFail) {
+                      score -= settings.hardFailPenalty;
+                    }
+                    return score;
+                  }
+
+                  async function waitForActiveTelemetry(timeoutMs) {
+                    var end = Date.now() + timeoutMs;
+                    while (Date.now() < end) {
+                      sendListenerPing();
+                      requestEnsureControl();
+                      readStorageSnapshot();
+                      var controlReady = false;
+                      if (latestTelemetry && Object.prototype.hasOwnProperty.call(latestTelemetry, "controlReady")) {
+                        controlReady = !!latestTelemetry.controlReady;
+                      }
+                      if (
+                        latestTelemetry &&
+                        latestTelemetry.type === "telemetry" &&
+                        latestTelemetry.active &&
+                        controlReady &&
+                        Array.isArray(latestTelemetry.cars) &&
+                        latestTelemetry.cars.length > 0
+                      ) {
+                        return true;
+                      }
+                      await sleep(80);
+                    }
+                    return false;
+                  }
+
+                  async function evaluate(genomeValues, evalMsIn, timeScaleIn) {
+                    var genome = normalizeGenome(genomeValues);
+                    var scale = clamp(safeNumber(timeScaleIn, 1), 1, 30);
+                    // Real telemetry mode runs at game wall-clock speed.
+                    // Keep evaluation horizon in real milliseconds; do not divide by scale.
+                    var evalMs = Math.max(450, Math.round(safeNumber(evalMsIn, 6000)));
+                    var loopSleepMs = Math.max(3, Math.round(10 / scale));
+
+                    stopPlayback();
+                    setProfileForScale(scale);
+                    sendListenerPing();
+                    requestEnsureControl();
+                    readStorageSnapshot();
+                    var ready = await waitForActiveTelemetry(30000);
+                    if (!ready) {
+                      clearControls();
+                      setDefaultProfile();
+                      return { error: "telemetry-timeout" };
+                    }
+
+                    pulseReset();
+                    // Give reset enough wall-clock time to settle before driving.
+                    await sleep(140);
+                    clearControls();
+                    requestEnsureControl();
+                    await sleep(180);
+
+                    var metrics = candidateMetrics();
+                    var endTick = Date.now() + evalMs;
+                    var lastFrame = -1;
+                    var evalStartedAt = Date.now();
+
+                    while (Date.now() < endTick) {
+                      sendListenerPing();
+                      requestEnsureControl();
+                      readStorageSnapshot();
+                      var message = latestTelemetry;
+                      if (
+                        message &&
+                        message.type === "telemetry" &&
+                        message.active &&
+                        (!Object.prototype.hasOwnProperty.call(message, "controlReady") || !!message.controlReady) &&
+                        Array.isArray(message.cars) &&
+                        message.cars.length > 0
+                      ) {
+                        var car = message.cars[0];
+                        var frame = safe(car.frames, -1);
+                        if (frame !== lastFrame) {
+                          lastFrame = frame;
+                          var controls = policyControls(genome, car);
+                          sendControlsState(controls, 180);
+                          updateMetrics(metrics, car, controls);
+                          if (
+                            metrics.finishFrame !== null ||
+                            metrics.hardFail ||
+                            metrics.offTrackFrames > settings.offTrackAbortFrames
+                          ) {
+                            break;
+                          }
+                        }
+                      }
+                      await sleep(loopSleepMs);
+                    }
+
+                    clearControls();
+                    setDefaultProfile();
+                    metrics.fitness = fitnessFromMetrics(metrics);
+                    var elapsedMs = Math.max(0, Date.now() - evalStartedAt);
+                    if (
+                      elapsedMs < Math.max(1200, Math.round(evalMs * 0.45)) &&
+                      metrics.maxCheckpoint <= 3 &&
+                      metrics.avgSpeed > 150 &&
+                      metrics.fallEvents === 0 &&
+                      metrics.offTrackFrames === 0 &&
+                      metrics.resetFrames === 0
+                    ) {
+                      return {
+                        error: "suspect-nonrace-telemetry",
+                        elapsedMs: elapsedMs,
+                        maxCheckpoint: metrics.maxCheckpoint,
+                        avgSpeed: metrics.avgSpeed,
+                        controlReady:
+                          !!(latestTelemetry && Object.prototype.hasOwnProperty.call(latestTelemetry, "controlReady")
+                            ? latestTelemetry.controlReady
+                            : false),
+                        controlCarId:
+                          latestTelemetry && typeof latestTelemetry.controlCarId === "number"
+                            ? latestTelemetry.controlCarId
+                            : null,
+                        selectedCarId:
+                          latestTelemetry && typeof latestTelemetry.selectedCarId === "number"
+                            ? latestTelemetry.selectedCarId
+                            : null,
+                      };
+                    }
+                    return {
+                      elapsedMs: elapsedMs,
+                      frame: metrics.frame,
+                      maxCheckpoint: metrics.maxCheckpoint,
+                      finishFrame: metrics.finishFrame,
+                      avgSpeed: metrics.avgSpeed,
+                      maxSpeed: metrics.maxSpeed,
+                      collisionCost: metrics.collisionCost,
+                      airborneFrames: metrics.airborneFrames,
+                      offTrackFrames: metrics.offTrackFrames,
+                      fallEvents: metrics.fallEvents,
+                      distanceTravelled: metrics.distanceTravelled,
+                      maxDistanceFromStart: metrics.maxDistanceFromStart,
+                      minY: metrics.minY,
+                      hardFail: metrics.hardFail,
+                      resetFrames: metrics.resetFrames,
+                      stallFrames: metrics.stallFrames,
+                      controlReady:
+                        !!(latestTelemetry && Object.prototype.hasOwnProperty.call(latestTelemetry, "controlReady")
+                          ? latestTelemetry.controlReady
+                          : false),
+                      controlCarId:
+                        latestTelemetry && typeof latestTelemetry.controlCarId === "number"
+                          ? latestTelemetry.controlCarId
+                          : null,
+                      selectedCarId:
+                        latestTelemetry && typeof latestTelemetry.selectedCarId === "number"
+                          ? latestTelemetry.selectedCarId
+                          : null,
+                      fitness: metrics.fitness,
+                    };
+                  }
+
+                  function stopPlayback() {
+                    if (playTimer !== null) {
+                      try {
+                        clearInterval(playTimer);
+                      } catch (err) {}
+                      playTimer = null;
+                    }
+                    playbackState.active = false;
+                    playbackState.genome = null;
+                    playLastFrame = -1;
+                    clearControls();
+                    setDefaultProfile();
+                  }
+
+                  function startPlayback(genomeValues, timeScaleIn) {
+                    var genome = normalizeGenome(genomeValues);
+                    var scale = clamp(safeNumber(timeScaleIn, 4), 1, 30);
+                    stopPlayback();
+                    playbackState.active = true;
+                    playbackState.genome = genome;
+                    playbackState.scale = scale;
+                    playLastFrame = -1;
+                    setProfileForScale(scale);
+                    sendListenerPing();
+                    pulseReset();
+                    setTimeout(function() {
+                      clearControls();
+                    }, Math.max(25, Math.round(120 / scale)));
+
+                    var loopMs = Math.max(9, Math.round(30 / Math.max(1, scale * 0.6)));
+                    playTimer = setInterval(function() {
+                      if (!playbackState.active || !playbackState.genome) {
+                        return;
+                      }
+                      sendListenerPing();
+                      readStorageSnapshot();
+                      var message = latestTelemetry;
+                      if (
+                        !message ||
+                        message.type !== "telemetry" ||
+                        !message.active ||
+                        !Array.isArray(message.cars) ||
+                        message.cars.length === 0
+                      ) {
+                        return;
+                      }
+                      var car = message.cars[0];
+                      var frame = safe(car.frames, -1);
+                      if (frame === playLastFrame) {
+                        return;
+                      }
+                      playLastFrame = frame;
+                      var controls = policyControls(playbackState.genome, car);
+                      sendControlsState(controls, 180);
+                    }, loopMs);
+
+                    return {
+                      ok: true,
+                      runId: runId,
+                      intervalMs: loopMs,
+                    };
+                  }
+
+                  configure(trackName, penalties);
+                  window.__pyGaLiveHelper = {
+                    version: 4,
+                    runId: runId,
+                    configure: configure,
+                    evaluate: evaluate,
+                    startPlayback: startPlayback,
+                    stopPlayback: stopPlayback,
+                    isPlaying: function() {
+                      return !!playbackState.active;
+                    },
+                  };
+
+                  return { ok: true, reused: false, runId: runId };
+                })(arguments[0], arguments[1]);
+                """,
+                track,
+                penalties,
+            )
+            return isinstance(result, dict) and bool(result.get("ok", False))
+        except Exception:
+            return False
+
+    def evaluate_genome_live(
+        self,
+        *,
+        run_id: str,
+        genome: list[float],
+        eval_ms: int,
+        time_scale: float,
+        track: str,
+        penalties: dict[str, float],
+        ensure_started: bool = False,
+    ) -> dict[str, object] | None:
+        run = self.runs.get(run_id)
+        if run is None:
+            return None
+        driver = self._driver_for_run(run_id)
+        if driver is None:
+            return None
+        eval_idx = int(self.live_eval_counts.get(run_id, 0)) + 1
+        self.live_eval_counts[run_id] = eval_idx
+        log_eval = eval_idx <= 3 or (eval_idx % 25 == 0)
+
+        if ensure_started:
+            try:
+                self._auto_start_track_in_window(
+                    driver=driver,
+                    track=track,
+                    timeout_s=18.0,
+                    run_id=run_id,
+                )
+            except Exception:
+                pass
+
+        helper_ready = False
+        started_at = time.time()
+        if log_eval:
+            self.logger(
+                f"{run_id}: live eval #{eval_idx} start "
+                f"(eval_ms={int(max(350, eval_ms))}, time_scale={float(max(1.0, time_scale)):.2f})"
+            )
+        for attempt in range(1, 6):
+            if self._ensure_live_policy_helper(driver=driver, track=track, penalties=penalties):
+                helper_ready = True
+                break
+            time.sleep(0.20 * attempt)
+        if not helper_ready:
+            elapsed = time.time() - started_at
+            self.logger(f"{run_id}: failed to install live policy helper (after {elapsed:.2f}s)")
+            return None
+
+        # Async script can spend time waiting for active telemetry + evaluation loop.
+        # Use non-blocking start+poll so one long async script timeout cannot kill training.
+        eval_horizon_s = float(max(600, int(eval_ms))) / 1000.0
+        hard_timeout_s = max(35.0, eval_horizon_s + 20.0)
+        eval_token = f"pyga_{run_id}_{int(time.time() * 1000)}_{eval_idx}"
+
+        try:
+            kickoff = driver.execute_script(
+                """
+                var genome = arguments[0];
+                var evalMs = arguments[1];
+                var timeScale = arguments[2];
+                var token = arguments[3];
+                if (!window.__pyGaLiveHelper || typeof window.__pyGaLiveHelper.evaluate !== "function") {
+                  return { ok: false, error: "helper-missing" };
+                }
+                var store = window.__pyGaLiveEvalStore || (window.__pyGaLiveEvalStore = {});
+                store[token] = {
+                  ready: false,
+                  result: null,
+                  startedAt: Date.now(),
+                };
+                Promise.resolve()
+                  .then(function() {
+                    return window.__pyGaLiveHelper.evaluate(genome, evalMs, timeScale);
+                  })
+                  .then(function(res) {
+                    var slot = store[token];
+                    if (!slot) {
+                      return;
+                    }
+                    slot.ready = true;
+                    slot.result = (res && typeof res === "object") ? res : { error: "empty-result" };
+                  })
+                  .catch(function(err) {
+                    var slot = store[token];
+                    if (!slot) {
+                      return;
+                    }
+                    slot.ready = true;
+                    slot.result = { error: String((err && err.message) ? err.message : err) };
+                  });
+                return { ok: true, token: token };
+                """,
+                genome,
+                int(max(350, eval_ms)),
+                float(max(1.0, time_scale)),
+                eval_token,
+            )
+        except Exception as err:
+            elapsed = time.time() - started_at
+            self.logger(f"{run_id}: live evaluation kickoff failed after {elapsed:.2f}s: {err}")
+            return None
+
+        if not isinstance(kickoff, dict) or not bool(kickoff.get("ok", False)):
+            elapsed = time.time() - started_at
+            reason = kickoff.get("error") if isinstance(kickoff, dict) else "invalid-kickoff-payload"
+            self.logger(f"{run_id}: live evaluation kickoff rejected after {elapsed:.2f}s: {reason}")
+            return None
+
+        result: dict[str, object] | None = None
+        poll_every_s = 0.20
+        last_pending_log = 0.0
+        while True:
+            elapsed = time.time() - started_at
+            if elapsed >= hard_timeout_s:
+                break
+            try:
+                poll_state = driver.execute_script(
+                    """
+                    var token = arguments[0];
+                    var store = window.__pyGaLiveEvalStore;
+                    if (!store || !store[token]) {
+                      return { state: "missing" };
+                    }
+                    var slot = store[token];
+                    if (slot.ready) {
+                      var out = slot.result;
+                      delete store[token];
+                      return { state: "done", result: out };
+                    }
+                    return {
+                      state: "pending",
+                      ageMs: Math.max(0, Date.now() - (slot.startedAt || Date.now())),
+                      visibility: (document && document.visibilityState) ? document.visibilityState : "unknown",
+                    };
+                    """,
+                    eval_token,
+                )
+            except Exception as err:
+                self.logger(f"{run_id}: live evaluation poll failed after {elapsed:.2f}s: {err}")
+                return None
+
+            if isinstance(poll_state, dict):
+                state = str(poll_state.get("state", ""))
+                if state == "done":
+                    maybe_result = poll_state.get("result")
+                    if isinstance(maybe_result, dict):
+                        result = maybe_result
+                    break
+                if state == "missing":
+                    self.logger(f"{run_id}: live evaluation slot missing after {elapsed:.2f}s")
+                    return None
+                if state == "pending" and (log_eval and (elapsed - last_pending_log >= 12.0)):
+                    age_ms = float(poll_state.get("ageMs", 0.0)) if isinstance(poll_state.get("ageMs"), (int, float)) else 0.0
+                    visibility = str(poll_state.get("visibility", "unknown"))
+                    self.logger(
+                        f"{run_id}: live eval #{eval_idx} pending ({elapsed:.1f}s elapsed, {age_ms/1000.0:.1f}s in-page, visibility={visibility})"
+                    )
+                    last_pending_log = elapsed
+            elif log_eval and (elapsed - last_pending_log >= 12.0):
+                self.logger(f"{run_id}: live eval #{eval_idx} pending ({elapsed:.1f}s elapsed)")
+                last_pending_log = elapsed
+
+            time.sleep(poll_every_s)
+
+        if result is None:
+            diagnostic: dict[str, object] | None = None
+            storage_key = f"polytrack_ga_telemetry_latest_v1_{run_id}"
+            try:
+                diagnostic_payload = driver.execute_script(
+                    """
+                    var storageKey = arguments[0];
+                    var token = arguments[1];
+                    var raw = null;
+                    var parsed = null;
+                    try {
+                      raw = localStorage.getItem(storageKey);
+                      parsed = raw ? JSON.parse(raw) : null;
+                    } catch (err) {
+                      parsed = null;
+                    }
+                    var message = parsed && parsed.message && typeof parsed.message === "object" ? parsed.message : null;
+                    var store = window.__pyGaLiveEvalStore || null;
+                    var slot = store ? store[token] : null;
+                    return {
+                      visibility: (document && document.visibilityState) ? document.visibilityState : "unknown",
+                      hasHelper: !!window.__pyGaLiveHelper,
+                      hasSlot: !!slot,
+                      slotAgeMs: slot && slot.startedAt ? Math.max(0, Date.now() - slot.startedAt) : null,
+                      telemetrySeq: parsed && parsed.seq ? Number(parsed.seq) : null,
+                      telemetryType: message && message.type ? String(message.type) : null,
+                      telemetryActive: !!(message && message.active),
+                      telemetryCars: (message && Array.isArray(message.cars)) ? message.cars.length : null,
+                      url: String((window && window.location && window.location.href) || ""),
+                    };
+                    """,
+                    storage_key,
+                    eval_token,
+                )
+                if isinstance(diagnostic_payload, dict):
+                    diagnostic = diagnostic_payload
+            except Exception:
+                diagnostic = None
+            try:
+                driver.execute_script(
+                    """
+                    var token = arguments[0];
+                    var store = window.__pyGaLiveEvalStore;
+                    if (store && store[token]) {
+                      delete store[token];
+                    }
+                    """,
+                    eval_token,
+                )
+            except Exception:
+                pass
+            elapsed = time.time() - started_at
+            self.logger(
+                f"{run_id}: live evaluation hard-timeout after {elapsed:.2f}s "
+                f"(limit {hard_timeout_s:.2f}s, diag={diagnostic})"
+            )
+            self._set_run_state(
+                run_id,
+                status="error",
+                detail="Live evaluation timeout (map/telemetry may be inactive)",
+            )
+            return None
+
+        if not isinstance(result, dict):
+            elapsed = time.time() - started_at
+            self.logger(f"{run_id}: live evaluation returned invalid payload after {elapsed:.2f}s")
+            return None
+        if isinstance(result.get("error"), str) and result.get("error"):
+            elapsed = time.time() - started_at
+            err_text = str(result.get("error"))
+            if err_text == "suspect-nonrace-telemetry":
+                self.logger(
+                    f"{run_id}: live evaluation rejected non-race telemetry after {elapsed:.2f}s "
+                    f"(cp={result.get('maxCheckpoint')}, avgSpeed={result.get('avgSpeed')}, "
+                    f"controlReady={result.get('controlReady')}, controlCarId={result.get('controlCarId')}, "
+                    f"selectedCarId={result.get('selectedCarId')})"
+                )
+            else:
+                self.logger(f"{run_id}: live evaluation error after {elapsed:.2f}s: {err_text}")
+            return None
+        elapsed = time.time() - started_at
+        if log_eval or elapsed >= 20.0:
+            cp = int(result.get("maxCheckpoint", 0)) if isinstance(result.get("maxCheckpoint"), (int, float)) else 0
+            ctrl_ready = result.get("controlReady")
+            ctrl_car = result.get("controlCarId")
+            sel_car = result.get("selectedCarId")
+            self.logger(
+                f"{run_id}: live eval #{eval_idx} done in {elapsed:.2f}s "
+                f"(maxCheckpoint={cp}, controlReady={ctrl_ready}, controlCarId={ctrl_car}, selectedCarId={sel_car})"
+            )
+        return result
+
+    def start_live_best_playback(
+        self,
+        *,
+        run_id: str,
+        genome: list[float],
+        track: str,
+        time_scale: float,
+        penalties: dict[str, float],
+    ) -> bool:
+        run = self.runs.get(run_id)
+        if run is None:
+            return False
+        driver = self._driver_for_run(run_id)
+        if driver is None:
+            return False
+
+        try:
+            self._auto_start_track_in_window(
+                driver=driver,
+                track=track,
+                timeout_s=14.0,
+                run_id=run_id,
+            )
+        except Exception:
+            pass
+
+        if not self._ensure_live_policy_helper(driver=driver, track=track, penalties=penalties):
+            self.logger(f"{run_id}: failed to install live policy helper for playback")
+            return False
+
+        try:
+            result = driver.execute_script(
+                """
+                if (!window.__pyGaLiveHelper || typeof window.__pyGaLiveHelper.startPlayback !== "function") {
+                  return { ok: false, reason: "helper-missing" };
+                }
+                return window.__pyGaLiveHelper.startPlayback(arguments[0], arguments[1]);
+                """,
+                genome,
+                float(max(1.0, time_scale)),
+            )
+        except Exception as err:
+            self.logger(f"{run_id}: failed to start live playback: {err}")
+            return False
+
+        ok = isinstance(result, dict) and bool(result.get("ok", False))
+        if ok:
+            self._set_run_state(
+                run_id,
+                progress_pct=100.0,
+                status="best-live",
+                detail=f"Playing current best policy live on {track}",
+            )
+        else:
+            self.logger(f"{run_id}: live playback rejected: {result}")
+        return ok
+
+    def stop_live_best_playback(self, *, run_id: str) -> bool:
+        driver = self._driver_for_run(run_id)
+        if driver is None:
+            return False
+        try:
+            result = driver.execute_script(
+                """
+                if (!window.__pyGaLiveHelper || typeof window.__pyGaLiveHelper.stopPlayback !== "function") {
+                  return { ok: false, reason: "helper-missing" };
+                }
+                window.__pyGaLiveHelper.stopPlayback();
+                return { ok: true };
+                """
+            )
+        except Exception as err:
+            self.logger(f"{run_id}: failed to stop live playback: {err}")
+            return False
+        ok = isinstance(result, dict) and bool(result.get("ok", False))
+        if ok and run_id in self.runs:
+            self._set_run_state(
+                run_id,
+                status="ready",
+                detail="Live best playback stopped",
+            )
+        return ok
+
     def stop_all(self) -> None:
         for run_id, driver in list(self.selenium_drivers.items()):
             try:
@@ -486,6 +2277,7 @@ class BrowserRunManager:
                 pass
             self.logger(f"Closed {run_id} (selenium)")
         self.selenium_drivers.clear()
+        self.live_eval_counts.clear()
 
         for run_id, run in list(self.runs.items()):
             proc = run.process
@@ -522,6 +2314,7 @@ class BrowserRunManager:
         launched: list[RunWindow] = []
         for idx, (run_id, url) in enumerate(urls):
             _ = idx
+            launch_url = self._with_ga_auto_start(url, enabled=False) if auto_start_track else url
             is_headless = bool(headless_workers and self._is_worker_run(run_id))
             profile_dir = tempfile.mkdtemp(prefix=f"polytrack_selenium_{run_id}_")
             options = webdriver.ChromeOptions()
@@ -552,7 +2345,7 @@ class BrowserRunManager:
 
             try:
                 driver = webdriver.Chrome(options=options)
-                driver.get(url)
+                driver.get(launch_url)
                 handle = driver.current_window_handle
                 self.selenium_drivers[run_id] = driver
             except Exception as err:
@@ -565,7 +2358,7 @@ class BrowserRunManager:
                 process=None,
                 profile_dir=profile_dir,
                 launched_at=time.time(),
-                url=url,
+                url=launch_url,
                 window_handle=handle,
                 headless=is_headless,
                 status="launched",
@@ -576,13 +2369,24 @@ class BrowserRunManager:
             self.runs[run_id] = run
 
         if auto_start_track:
-            main_run_id = None
+            start_results: dict[str, bool] = {}
+            start_lock = threading.Lock()
+            starter_threads: list[tuple[str, threading.Thread]] = []
+
+            def run_starter(run: RunWindow) -> None:
+                driver = self.selenium_drivers.get(run.run_id)
+                self._set_run_state(run.run_id, progress_pct=76.0, status="starting", detail=f"Starting {track}")
+                ok = self._auto_start_track_in_window(
+                    driver=driver,
+                    track=track,
+                    timeout_s=18.0,
+                    run_id=run.run_id,
+                )
+                with start_lock:
+                    start_results[run.run_id] = bool(ok)
+
             for run in launched:
-                if not run.headless:
-                    main_run_id = run.run_id
-                    break
-            for run in launched:
-                if main_run_id is not None and run.run_id != main_run_id:
+                if run.headless:
                     self._set_run_state(
                         run.run_id,
                         progress_pct=100.0,
@@ -590,10 +2394,21 @@ class BrowserRunManager:
                         detail="Headless worker launched (no UI map click required)",
                     )
                     continue
+                thread = threading.Thread(target=run_starter, args=(run,), daemon=True)
+                starter_threads.append((run.run_id, thread))
+                thread.start()
 
-                driver = self.selenium_drivers.get(run.run_id)
-                self._set_run_state(run.run_id, progress_pct=76.0, status="starting", detail=f"Starting {track}")
-                ok = self._auto_start_track_in_window(driver=driver, track=track, timeout_s=14.0)
+            for run_id, thread in starter_threads:
+                thread.join(timeout=60.0)
+                if thread.is_alive():
+                    with start_lock:
+                        start_results[run_id] = False
+                    self.logger(f"{run_id}: auto-start thread timeout")
+
+            for run in launched:
+                if run.headless:
+                    continue
+                ok = bool(start_results.get(run.run_id, False))
                 if ok:
                     self._set_run_state(run.run_id, progress_pct=100.0, status="ready", detail=f"{track} started")
                     self.logger(f"{run.run_id}: auto-started {track}")
@@ -740,6 +2555,7 @@ class BrowserRunManager:
                 "v": str(cache_bust),
                 "gaRunId": run_id,
                 "gaTrack": track,
+                "gaAutoStart": "1" if auto_start_track else "0",
             }
             url = f"{base_url}/index.html?{urllib.parse.urlencode(query)}"
             urls.append((run_id, url))
@@ -792,12 +2608,9 @@ class BrowserRunManager:
 
     def running_count(self) -> int:
         alive = 0
-        for driver in self.selenium_drivers.values():
-            try:
-                if len(driver.window_handles) > 0:
-                    alive += 1
-            except Exception:
-                pass
+        for run_id in self.selenium_drivers.keys():
+            if run_id in self.runs:
+                alive += 1
 
         for run in self.runs.values():
             if run.run_id in self.selenium_drivers:
@@ -857,6 +2670,7 @@ class GAConfig:
     population: int = 36
     generations: int = 40
     endless_mode: bool = False
+    real_mode: bool = True
     eval_seconds: float = 10.0
     time_scale: float = 3.0
     mutation_rate: float = 0.08
@@ -876,6 +2690,7 @@ class GAConfig:
         cfg.population = max(4, min(256, int(round(cfg.population))))
         cfg.generations = max(1, min(5000, int(round(cfg.generations))))
         cfg.endless_mode = bool(cfg.endless_mode)
+        cfg.real_mode = bool(cfg.real_mode)
         cfg.eval_seconds = max(1.0, min(120.0, float(cfg.eval_seconds)))
         cfg.time_scale = max(1.0, min(30.0, float(cfg.time_scale)))
 
@@ -967,7 +2782,7 @@ class TrainerUpdate:
 
 
 class PythonGATrainer(threading.Thread):
-    GENOME_SIZE = 96
+    GENOME_SIZE = 65
 
     def __init__(
         self,
@@ -978,6 +2793,7 @@ class PythonGATrainer(threading.Thread):
         update_queue: queue.Queue[TrainerUpdate],
         log_queue: queue.Queue[str],
         stop_event: threading.Event,
+        live_evaluator: Callable[[list[float], GAConfig, threading.Event], CandidateMetrics | None] | None = None,
     ) -> None:
         super().__init__(daemon=True)
         self.track = track
@@ -986,6 +2802,7 @@ class PythonGATrainer(threading.Thread):
         self.update_queue = update_queue
         self.log_queue = log_queue
         self.stop_event = stop_event
+        self.live_evaluator = live_evaluator
 
         # Deterministic hidden objective per track; this makes training behavior stable.
         seed_bytes = hashlib.sha256(self.track.encode("utf-8")).digest()
@@ -996,7 +2813,9 @@ class PythonGATrainer(threading.Thread):
         try:
             self._run_training()
         except Exception as err:  # pragma: no cover - safety guard
+            tb = traceback.format_exc()
             self.log_queue.put(f"Trainer error: {err}")
+            self.log_queue.put(tb.rstrip())
             self.update_queue.put(
                 TrainerUpdate(
                     kind="error",
@@ -1011,7 +2830,7 @@ class PythonGATrainer(threading.Thread):
                     remaining_evals=None,
                     best=None,
                     latest_metrics=None,
-                    message=str(err),
+                    message=f"{err} (see log for traceback)",
                 )
             )
 
@@ -1064,13 +2883,14 @@ class PythonGATrainer(threading.Thread):
             self.log_queue.put(
                 "Starting new Python GA run: "
                 f"population={cfg.population}, generations={cfg.generations}, endless_mode={cfg.endless_mode}, "
-                f"eval_seconds={cfg.eval_seconds:.2f}, time_scale={cfg.time_scale:.2f}"
+                f"eval_seconds={cfg.eval_seconds:.2f}, time_scale={cfg.time_scale:.2f}, "
+                f"mode={'real' if cfg.real_mode else 'synthetic'}"
             )
         else:
             self.log_queue.put(
                 "Starting resumed Python GA run: "
                 f"generation_start={generation_start}, generations={cfg.generations}, endless_mode={cfg.endless_mode}, "
-                f"time_scale={cfg.time_scale:.2f}"
+                f"time_scale={cfg.time_scale:.2f}, mode={'real' if cfg.real_mode else 'synthetic'}"
             )
 
         started_at = time.time()
@@ -1117,7 +2937,24 @@ class PythonGATrainer(threading.Thread):
                 if self.stop_event.is_set():
                     break
 
-                metrics = self._evaluate(genome, target)
+                metrics: CandidateMetrics | None = None
+                if cfg.real_mode:
+                    if self.live_evaluator is not None:
+                        metrics = self.live_evaluator(list(genome), cfg, self.stop_event)
+                        if metrics is None:
+                            self.log_queue.put(
+                                "Live evaluator returned no result. Stopping trainer to avoid synthetic fallback."
+                            )
+                            self.stop_event.set()
+                            break
+                    else:
+                        self.log_queue.put(
+                            "Real mode was requested but no live evaluator is attached. Training cannot continue."
+                        )
+                        self.stop_event.set()
+                        break
+                if metrics is None:
+                    metrics = self._evaluate(genome, target)
                 results.append((genome, metrics))
 
                 eval_count += 1
@@ -1308,8 +3145,10 @@ class PythonGATrainer(threading.Thread):
     def _sanitize_genome(self, genome: object) -> list[float] | None:
         if not isinstance(genome, list):
             return None
-        if len(genome) != self.GENOME_SIZE:
+        if len(genome) < self.GENOME_SIZE:
             return None
+        if len(genome) > self.GENOME_SIZE:
+            genome = genome[: self.GENOME_SIZE]
         out: list[float] = []
         for value in genome:
             try:
@@ -1771,20 +3610,44 @@ class ProgressStore:
 
 class ControlCenterGUI:
     HISTORY_MAX = 360
+    SUMMER1_OVERLAY_SAMPLES = 161
+    SUMMER1_OVERLAY_ANCHORS: list[tuple[float, float]] = [
+        (0.07, 0.24),
+        (0.18, 0.17),
+        (0.36, 0.15),
+        (0.56, 0.20),
+        (0.75, 0.18),
+        (0.89, 0.30),
+        (0.90, 0.45),
+        (0.82, 0.60),
+        (0.70, 0.69),
+        (0.66, 0.81),
+        (0.54, 0.88),
+        (0.38, 0.86),
+        (0.24, 0.76),
+        (0.16, 0.62),
+        (0.11, 0.48),
+        (0.08, 0.34),
+        (0.07, 0.24),
+    ]
 
     def __init__(self, project_dir: str) -> None:
         self.project_dir = project_dir
+        self.log_dir = os.path.join(self.project_dir, "logs")
+        os.makedirs(self.log_dir, exist_ok=True)
+        self.log_file_path = os.path.join(self.log_dir, "control_center.log")
+
+        self.events: queue.Queue[TrainerUpdate] = queue.Queue()
+        self.log_events: queue.Queue[str] = queue.Queue()
+
         self.server = StaticServer(project_dir)
-        self.browser = BrowserRunManager(self.log)
+        self.browser = BrowserRunManager(self._queue_log)
         self.progress = ProgressStore(project_dir)
 
         self.root = tk.Tk()
         self.root.title("PolyTrack Python Control Center")
         self.root.geometry("1280x940")
         self.root.minsize(1080, 820)
-
-        self.events: queue.Queue[TrainerUpdate] = queue.Queue()
-        self.log_events: queue.Queue[str] = queue.Queue()
 
         self.trainer_stop_event = threading.Event()
         self.trainer_thread: PythonGATrainer | None = None
@@ -1827,6 +3690,7 @@ class ControlCenterGUI:
         self.ga_population_var = tk.IntVar(value=36)
         self.ga_generations_var = tk.IntVar(value=40)
         self.ga_endless_mode_var = tk.BooleanVar(value=False)
+        self.ga_real_mode_var = tk.BooleanVar(value=True)
         self.ga_eval_seconds_var = tk.DoubleVar(value=10.0)
         self.ga_time_scale_var = tk.DoubleVar(value=3.0)
         self.ga_mutation_rate_var = tk.DoubleVar(value=0.08)
@@ -1870,6 +3734,12 @@ class ControlCenterGUI:
         self.autosave_max_count_var = tk.IntVar(value=20)
 
         self.save_label_var = tk.StringVar(value="summer1_session")
+        self.real_eval_run_id: str | None = None
+        self.real_eval_prepared = False
+        self.summer1_overlay_points = self._resample_polyline(
+            self.SUMMER1_OVERLAY_ANCHORS,
+            self.SUMMER1_OVERLAY_SAMPLES,
+        )
 
     def _build_ui(self) -> None:
         outer = ttk.Frame(self.root, padding=12)
@@ -1989,7 +3859,7 @@ class ControlCenterGUI:
             "2) Click Launch Windows (keep Auto-start enabled)\\n"
             "3) Wait for each browser window to enter the run\\n"
             "4) Go to Trainer tab and click Start Training\\n"
-            "5) Use Pause + Show Best to pause trainer and jump to main run window\\n"
+            "5) Use Pause + Show Best to pause trainer and replay the current best live in the main run window\\n"
             "6) Use Progress tab to save/load everything between runs"
         )
         ttk.Label(quick, text=quick_text, justify=tk.LEFT).pack(anchor=tk.W)
@@ -2061,11 +3931,16 @@ class ControlCenterGUI:
             text="Endless generations mode (runs until Stop is pressed)",
             variable=self.ga_endless_mode_var,
         ).pack(anchor=tk.W, pady=(10, 0))
+        ttk.Checkbutton(
+            config,
+            text="Real in-game telemetry evaluation (recommended; required for true Pause + Show Best replay)",
+            variable=self.ga_real_mode_var,
+        ).pack(anchor=tk.W, pady=(6, 0))
         ttk.Label(
             config,
             text=(
-                "Fitness combines checkpoint progress + checkpoint clears + speed + stability rewards, "
-                "with strong penalties for falls/off-track/reset/stall/depth/hard-fail and large finish bonuses."
+                "Real mode uses browser telemetry (checkpoint/speed/fall/depth/reset/stall/finish) "
+                "and applies configured penalties directly. Synthetic mode is fallback only."
             ),
             wraplength=1000,
         ).pack(anchor=tk.W, pady=(6, 0))
@@ -2188,13 +4063,33 @@ class ControlCenterGUI:
         frame = ttk.Frame(self.tab_graphs)
         frame.pack(fill=tk.BOTH, expand=True)
 
+        overlay_box = ttk.LabelFrame(frame, text="Summer1 Top-Down Best Distance Overlay", padding=8)
+        overlay_box.pack(fill=tk.BOTH, expand=False)
+        ttk.Label(
+            overlay_box,
+            text=(
+                "Simple Summer1 top-down view. Cyan path shows the current best run distance; "
+                "marker label shows time (finish time when solved, otherwise a pace estimate)."
+            ),
+            wraplength=980,
+        ).pack(anchor=tk.W, pady=(0, 6))
+        self.canvas_summer1_overlay = tk.Canvas(
+            overlay_box,
+            width=1080,
+            height=300,
+            bg="#081015",
+            highlightthickness=1,
+            highlightbackground="#1f3744",
+        )
+        self.canvas_summer1_overlay.pack(fill=tk.BOTH, expand=True)
+
         ttk.Label(
             frame,
             text=(
                 "Graphs use edge-zoomed X scaling (exponential-like) so early and late training behavior "
                 "are both easier to inspect."
             ),
-        ).pack(anchor=tk.W, pady=(0, 6))
+        ).pack(anchor=tk.W, pady=(10, 6))
 
         self.canvas_fitness = tk.Canvas(frame, width=1080, height=170, bg="#0f1c24", highlightthickness=1)
         self.canvas_checkpoint = tk.Canvas(frame, width=1080, height=170, bg="#0f1c24", highlightthickness=1)
@@ -2206,6 +4101,7 @@ class ControlCenterGUI:
         self.canvas_finish.pack(fill=tk.X, pady=(0, 8))
         self.canvas_pace.pack(fill=tk.X, pady=(0, 0))
 
+        self.canvas_summer1_overlay.bind("<Configure>", lambda _event: self._draw_summer1_overlay())
         self._draw_all_graphs()
 
     def _build_progress_tab(self) -> None:
@@ -2290,8 +4186,14 @@ class ControlCenterGUI:
 
     def log(self, message: str) -> None:
         stamp = datetime.datetime.now().strftime("%H:%M:%S")
+        line = f"[{stamp}] {message}"
+        try:
+            with open(self.log_file_path, "a", encoding="utf-8") as handle:
+                handle.write(line + "\n")
+        except Exception:
+            pass
         if hasattr(self, "log_text"):
-            self.log_text.insert(tk.END, f"[{stamp}] {message}\n")
+            self.log_text.insert(tk.END, line + "\n")
             self.log_text.see(tk.END)
 
     def _queue_log(self, message: str) -> None:
@@ -2326,7 +4228,27 @@ class ControlCenterGUI:
         browser = self.browser_var.get().strip() or "auto"
         return track, runs, browser
 
+    def _ensure_trainer_stopped_for_window_ops(self) -> bool:
+        if self.trainer_thread is None or not self.trainer_thread.is_alive():
+            return True
+        self.log("Stopping trainer before changing run windows...")
+        self.trainer_stop_event.set()
+        try:
+            self.trainer_thread.join(timeout=4.0)
+        except Exception:
+            pass
+        if self.trainer_thread is not None and self.trainer_thread.is_alive():
+            self.log("Trainer is still shutting down; wait a moment and try again.")
+            return False
+        self.real_eval_prepared = False
+        self.start_train_btn.configure(state=tk.NORMAL)
+        self.stop_train_btn.configure(state=tk.DISABLED)
+        self.trainer_state_var.set("Trainer: idle")
+        return True
+
     def launch_windows(self) -> None:
+        if not self._ensure_trainer_stopped_for_window_ops():
+            return
         launch = self._collect_launch()
         if launch is None:
             return
@@ -2356,6 +4278,8 @@ class ControlCenterGUI:
         self.launch_windows()
 
     def close_windows(self) -> None:
+        if not self._ensure_trainer_stopped_for_window_ops():
+            return
         self.browser.stop_all()
         self.instances_live_var.set("Run instances alive: 0")
         self.log("Closed all run instances")
@@ -2369,6 +4293,7 @@ class ControlCenterGUI:
                 population=int(self.ga_population_var.get()),
                 generations=int(self.ga_generations_var.get()),
                 endless_mode=bool(self.ga_endless_mode_var.get()),
+                real_mode=bool(self.ga_real_mode_var.get()),
                 eval_seconds=float(self.ga_eval_seconds_var.get()),
                 time_scale=float(self.ga_time_scale_var.get()),
                 mutation_rate=float(self.ga_mutation_rate_var.get()),
@@ -2388,6 +4313,7 @@ class ControlCenterGUI:
         self.ga_population_var.set(cfg.population)
         self.ga_generations_var.set(cfg.generations)
         self.ga_endless_mode_var.set(cfg.endless_mode)
+        self.ga_real_mode_var.set(cfg.real_mode)
         self.ga_eval_seconds_var.set(cfg.eval_seconds)
         self.ga_time_scale_var.set(cfg.time_scale)
         self.ga_mutation_rate_var.set(cfg.mutation_rate)
@@ -2416,6 +4342,7 @@ class ControlCenterGUI:
         self.ga_population_var.set(population)
         self.ga_generations_var.set(200)
         self.ga_endless_mode_var.set(True)
+        self.ga_real_mode_var.set(True)
         self.ga_eval_seconds_var.set(8.0)
         self.ga_time_scale_var.set(7.5)
         self.ga_mutation_rate_var.set(0.09)
@@ -2433,8 +4360,296 @@ class ControlCenterGUI:
         self.log(
             "Applied CPU-based recommendations: "
             f"windows={windows} (run1 visible + workers headless), population={population}, elites={elites}, "
-            "endless mode=on."
+            "endless mode=on, real telemetry mode=on."
         )
+
+    @staticmethod
+    def _live_penalty_payload(cfg: GAConfig) -> dict[str, float]:
+        return {
+            "fall_event_penalty": float(cfg.fall_event_penalty),
+            "fall_frame_penalty": float(cfg.fall_frame_penalty),
+            "fall_depth_penalty": float(cfg.fall_depth_penalty),
+            "reset_frame_penalty": float(cfg.reset_frame_penalty),
+            "stall_frame_penalty": float(cfg.stall_frame_penalty),
+            "hard_fail_penalty": float(cfg.hard_fail_penalty),
+        }
+
+    def _current_live_penalties(self) -> dict[str, float]:
+        defaults = GAConfig().normalized()
+
+        def as_float(var: tk.Variable, fallback: float) -> float:
+            try:
+                value = float(var.get())
+            except Exception:
+                value = fallback
+            if not math.isfinite(value):
+                return fallback
+            return max(0.0, min(2_000_000.0, value))
+
+        return {
+            "fall_event_penalty": as_float(self.ga_fall_event_penalty_var, defaults.fall_event_penalty),
+            "fall_frame_penalty": as_float(self.ga_fall_frame_penalty_var, defaults.fall_frame_penalty),
+            "fall_depth_penalty": as_float(self.ga_fall_depth_penalty_var, defaults.fall_depth_penalty),
+            "reset_frame_penalty": as_float(self.ga_reset_penalty_var, defaults.reset_frame_penalty),
+            "stall_frame_penalty": as_float(self.ga_stall_penalty_var, defaults.stall_frame_penalty),
+            "hard_fail_penalty": as_float(self.ga_hard_fail_penalty_var, defaults.hard_fail_penalty),
+        }
+
+    def _pick_real_eval_run_id(self) -> str | None:
+        if not self.browser.runs:
+            return None
+        visible_selenium = [
+            run_id
+            for run_id, run in self.browser.runs.items()
+            if (run_id in self.browser.selenium_drivers and not run.headless)
+        ]
+        if visible_selenium:
+            return sorted(visible_selenium, key=lambda rid: (0 if rid == "run1" else 1, rid))[0]
+
+        selenium_any = [run_id for run_id in self.browser.runs.keys() if run_id in self.browser.selenium_drivers]
+        if selenium_any:
+            return sorted(selenium_any, key=lambda rid: (0 if rid == "run1" else 1, rid))[0]
+        return None
+
+    def _ensure_real_eval_run(self, *, track: str) -> str | None:
+        if not self._ensure_at_least_one_run_window():
+            return None
+
+        run_id = self._pick_real_eval_run_id()
+        if run_id is None:
+            self.log(
+                "Real telemetry mode requires a Selenium-backed run window "
+                "(browser auto/chrome/chromium/edge)."
+            )
+            return None
+        ready = False
+        try:
+            ready = self.browser.focus_and_prepare_run(
+                run_id=run_id,
+                track=track,
+                show_instructions=True,
+                focus_window=False,
+            )
+        except Exception:
+            ready = False
+        if not ready:
+            self.log(
+                f"{run_id}: could not confirm active map telemetry during preflight. "
+                "Auto-start likely failed; relaunch and try again."
+            )
+            return None
+        return run_id
+
+    def _live_result_to_metrics(self, *, result: dict[str, object], cfg: GAConfig, track: str) -> CandidateMetrics:
+        def n_float(key: str, default: float = 0.0) -> float:
+            try:
+                value = float(result.get(key, default))
+            except Exception:
+                return default
+            if not math.isfinite(value):
+                return default
+            return value
+
+        def n_int(key: str, default: int = 0) -> int:
+            try:
+                return int(result.get(key, default))
+            except Exception:
+                return default
+
+        max_checkpoint = max(0, n_int("maxCheckpoint", 0))
+        total_checkpoints = 10
+        checkpoint_span = 12
+        checkpoints_cleared = int(max(0, min(total_checkpoints, max_checkpoint // checkpoint_span)))
+        if checkpoints_cleared >= total_checkpoints:
+            next_checkpoint_index = total_checkpoints
+            checkpoint_leg_progress_pct = 100.0
+            distance_to_next_checkpoint_pct = 0.0
+        else:
+            next_checkpoint_index = checkpoints_cleared + 1
+            leg_start = checkpoints_cleared * checkpoint_span
+            leg_end = next_checkpoint_index * checkpoint_span
+            leg_ratio = (max_checkpoint - leg_start) / max(1.0, float(leg_end - leg_start))
+            checkpoint_leg_progress_pct = max(0.0, min(100.0, leg_ratio * 100.0))
+            distance_to_next_checkpoint_pct = max(0.0, 100.0 - checkpoint_leg_progress_pct)
+
+        track_progress_pct = max(0.0, min(100.0, (max_checkpoint / 120.0) * 100.0))
+        first_checkpoint_progress_pct = max(0.0, min(100.0, (max_checkpoint / 12.0) * 100.0))
+        distance_to_first_checkpoint = max(0.0, (12.0 - max_checkpoint) / 12.0)
+
+        finish_raw = result.get("finishFrame")
+        finish_frame = None
+        if finish_raw is not None:
+            try:
+                finish_frame = int(finish_raw)
+            except Exception:
+                finish_frame = None
+        # Reject stale replay finish markers that do not match near-complete checkpoint progress.
+        if finish_frame is not None and max_checkpoint < 108:
+            finish_frame = None
+        if finish_frame is not None:
+            max_checkpoint = max(120, max_checkpoint)
+            checkpoints_cleared = total_checkpoints
+            next_checkpoint_index = total_checkpoints
+            checkpoint_leg_progress_pct = 100.0
+            distance_to_next_checkpoint_pct = 0.0
+            track_progress_pct = 100.0
+            first_checkpoint_progress_pct = 100.0
+            distance_to_first_checkpoint = 0.0
+
+        avg_speed = max(0.0, n_float("avgSpeed", 0.0))
+        max_speed = max(0.0, n_float("maxSpeed", 0.0))
+        distance_travelled = max(0.0, n_float("distanceTravelled", 0.0))
+        max_distance_from_start = max(0.0, n_float("maxDistanceFromStart", 0.0))
+        if max_checkpoint <= 3 and distance_travelled > 0.0:
+            # In some in-game modes checkpoint index has a tiny range (0..3).
+            # Derive a broader progress proxy from travelled distance.
+            distance_cp_proxy = int(max(0.0, min(117.0, distance_travelled / 8.0)))
+            max_checkpoint = max(max_checkpoint, distance_cp_proxy)
+            checkpoints_cleared = int(max(0, min(total_checkpoints, max_checkpoint // checkpoint_span)))
+            if checkpoints_cleared >= total_checkpoints:
+                next_checkpoint_index = total_checkpoints
+                checkpoint_leg_progress_pct = 100.0
+                distance_to_next_checkpoint_pct = 0.0
+            else:
+                next_checkpoint_index = checkpoints_cleared + 1
+                leg_start = checkpoints_cleared * checkpoint_span
+                leg_end = next_checkpoint_index * checkpoint_span
+                leg_ratio = (max_checkpoint - leg_start) / max(1.0, float(leg_end - leg_start))
+                checkpoint_leg_progress_pct = max(0.0, min(100.0, leg_ratio * 100.0))
+                distance_to_next_checkpoint_pct = max(0.0, 100.0 - checkpoint_leg_progress_pct)
+            track_progress_pct = max(0.0, min(100.0, (max_checkpoint / 120.0) * 100.0))
+            first_checkpoint_progress_pct = max(0.0, min(100.0, (max_checkpoint / 12.0) * 100.0))
+            distance_to_first_checkpoint = max(0.0, (12.0 - max_checkpoint) / 12.0)
+        collision_cost = max(0.0, n_float("collisionCost", 0.0))
+        airborne_frames = max(0, n_int("airborneFrames", 0))
+        off_track_frames = max(0, n_int("offTrackFrames", 0))
+        fall_events = max(0, n_int("fallEvents", 0))
+        min_y = n_float("minY", 0.0)
+        reset_frames = max(0, n_int("resetFrames", 0))
+        stall_frames = max(0, n_int("stallFrames", 0))
+        hard_fail = bool(result.get("hardFail", False))
+
+        fall_y = -5.2 if track == "summer1" else -4.0
+        progress_reward = max_checkpoint * 15000.0 + distance_travelled * 140.0 + max_distance_from_start * 220.0
+        checkpoint_reward = checkpoints_cleared * 8500.0 + checkpoint_leg_progress_pct * 75.0
+        speed_reward = avg_speed * 110.0 + max_speed * 24.0
+        stability_reward = max(0.0, 800.0 - collision_cost * 2.5)
+        finish_reward = 0.0
+        if finish_frame is not None:
+            finish_reward += 350000.0
+            finish_reward -= max(0.0, float(finish_frame)) * 70.0
+
+        penalty_total = 0.0
+        penalty_total += collision_cost * 7.5
+        penalty_total += airborne_frames * 1.2
+        penalty_total += off_track_frames * cfg.fall_frame_penalty
+        penalty_total += fall_events * cfg.fall_event_penalty
+        penalty_total += reset_frames * cfg.reset_frame_penalty
+        penalty_total += stall_frames * cfg.stall_frame_penalty
+        if min_y < fall_y:
+            penalty_total += (fall_y - min_y) * cfg.fall_depth_penalty
+        if hard_fail:
+            penalty_total += cfg.hard_fail_penalty
+
+        fitness = n_float(
+            "fitness",
+            progress_reward + checkpoint_reward + speed_reward + stability_reward + finish_reward - penalty_total,
+        )
+
+        return CandidateMetrics(
+            fitness=fitness,
+            max_checkpoint=max_checkpoint,
+            track_progress_pct=track_progress_pct,
+            first_checkpoint_progress_pct=first_checkpoint_progress_pct,
+            distance_to_first_checkpoint=distance_to_first_checkpoint,
+            checkpoints_cleared=checkpoints_cleared,
+            next_checkpoint_index=next_checkpoint_index,
+            checkpoint_leg_progress_pct=checkpoint_leg_progress_pct,
+            distance_to_next_checkpoint_pct=distance_to_next_checkpoint_pct,
+            finish_frame=finish_frame,
+            avg_speed=avg_speed,
+            max_speed=max_speed,
+            progress_reward=progress_reward,
+            speed_reward=speed_reward,
+            checkpoint_reward=checkpoint_reward,
+            finish_reward=finish_reward,
+            stability_reward=stability_reward,
+            penalty_total=penalty_total,
+            collision_cost=collision_cost,
+            airborne_frames=airborne_frames,
+            off_track_frames=off_track_frames,
+            fall_events=fall_events,
+            min_y=min_y,
+            reset_frames=reset_frames,
+            stall_frames=stall_frames,
+            hard_fail=hard_fail,
+        )
+
+    def _evaluate_genome_live_for_trainer(
+        self,
+        *,
+        run_id: str,
+        track: str,
+        genome: list[float],
+        cfg: GAConfig,
+        stop_event: threading.Event,
+    ) -> CandidateMetrics | None:
+        if stop_event.is_set():
+            return None
+
+        if not self.real_eval_prepared:
+            self.log_events.put(f"{run_id}: preparing map and telemetry listener...")
+            prepared = False
+            try:
+                prepared = self.browser.focus_and_prepare_run(
+                    run_id=run_id,
+                    track=track,
+                    show_instructions=True,
+                    focus_window=False,
+                )
+            except Exception:
+                prepared = False
+            self.real_eval_prepared = bool(prepared)
+            if not prepared:
+                self.log_events.put(f"{run_id}: prepare did not confirm active map; retrying.")
+
+        result = self.browser.evaluate_genome_live(
+            run_id=run_id,
+            genome=genome,
+            eval_ms=int(max(450, cfg.eval_seconds * 1000.0)),
+            time_scale=cfg.time_scale,
+            track=track,
+            penalties=self._live_penalty_payload(cfg),
+            ensure_started=True,
+        )
+        if result is None and not stop_event.is_set():
+            self.log_events.put(f"{run_id}: telemetry timeout, retrying map start and evaluation...")
+            prepared_retry = False
+            try:
+                prepared_retry = self.browser.focus_and_prepare_run(
+                    run_id=run_id,
+                    track=track,
+                    show_instructions=True,
+                    focus_window=False,
+                )
+            except Exception:
+                prepared_retry = False
+            self.real_eval_prepared = bool(prepared_retry)
+            if not prepared_retry:
+                self.log_events.put(f"{run_id}: retry prepare still could not confirm active map.")
+            result = self.browser.evaluate_genome_live(
+                run_id=run_id,
+                genome=genome,
+                eval_ms=int(max(450, cfg.eval_seconds * 1000.0)),
+                time_scale=cfg.time_scale,
+                track=track,
+                penalties=self._live_penalty_payload(cfg),
+                ensure_started=True,
+            )
+        if result is None:
+            self.real_eval_prepared = False
+            return None
+        return self._live_result_to_metrics(result=result, cfg=cfg, track=track)
 
     def start_training(self) -> None:
         if self.trainer_thread is not None and self.trainer_thread.is_alive():
@@ -2449,6 +4664,32 @@ class ControlCenterGUI:
         self.track_var.set(track)
         self.progress_track_var.set(f"progress/{track}")
 
+        live_evaluator: Callable[[list[float], GAConfig, threading.Event], CandidateMetrics | None] | None = None
+        self.real_eval_run_id = None
+        self.real_eval_prepared = False
+        if cfg.real_mode:
+            run_id = self._ensure_real_eval_run(track=track)
+            if run_id is None:
+                messagebox.showerror(
+                    "Real mode unavailable",
+                    "Could not prepare a Selenium-backed run window for real telemetry evaluation.\n"
+                    "Use browser=auto/chrome/chromium/edge and relaunch windows.",
+                )
+                return
+            self.real_eval_run_id = run_id
+
+            def _live_eval(genome: list[float], live_cfg: GAConfig, stop_event: threading.Event) -> CandidateMetrics | None:
+                return self._evaluate_genome_live_for_trainer(
+                    run_id=run_id,
+                    track=track,
+                    genome=genome,
+                    cfg=live_cfg,
+                    stop_event=stop_event,
+                )
+
+            live_evaluator = _live_eval
+            self.log(f"Real telemetry mode enabled on {run_id}. Training will evaluate in-game via telemetry.")
+
         self.trainer_stop_event = threading.Event()
         self.trainer_thread = PythonGATrainer(
             track=track,
@@ -2457,6 +4698,7 @@ class ControlCenterGUI:
             update_queue=self.events,
             log_queue=self.log_events,
             stop_event=self.trainer_stop_event,
+            live_evaluator=live_evaluator,
         )
 
         self.resume_snapshot = None
@@ -2464,13 +4706,14 @@ class ControlCenterGUI:
         self.trainer_state_var.set("Trainer: running (endless)" if cfg.endless_mode else "Trainer: running")
         self.start_train_btn.configure(state=tk.DISABLED)
         self.stop_train_btn.configure(state=tk.NORMAL)
-        self.log("Started Python GA trainer")
+        self.log(f"Started Python GA trainer ({'real telemetry' if cfg.real_mode else 'synthetic'})")
 
     def stop_training(self) -> None:
         if self.trainer_thread is None or not self.trainer_thread.is_alive():
             self.log("Trainer is not running")
             return
         self.trainer_stop_event.set()
+        self.real_eval_prepared = False
         self.log("Stop requested for trainer")
 
     def _ensure_at_least_one_run_window(self) -> bool:
@@ -2510,6 +4753,12 @@ class ControlCenterGUI:
             self.trainer_stop_event.set()
             self.trainer_state_var.set("Trainer: pausing")
             self.log("Pause requested. Trainer is stopping.")
+            try:
+                self.trainer_thread.join(timeout=2.0)
+            except Exception:
+                pass
+            if self.trainer_thread is not None and self.trainer_thread.is_alive():
+                self.log("Trainer is still shutting down; if replay does not start immediately, click Pause + Show Best once more.")
         else:
             self.log("Trainer is already paused.")
 
@@ -2525,12 +4774,36 @@ class ControlCenterGUI:
         ok = self.browser.focus_and_prepare_run(run_id=run_id, track=track, show_instructions=True)
         if ok:
             self.log(f"Showing main browser window: {run_id} (track={track}).")
+            if self.global_best is not None and self.global_best.genome:
+                started = self.browser.start_live_best_playback(
+                    run_id=run_id,
+                    genome=self.global_best.genome,
+                    track=track,
+                    time_scale=max(1.0, float(self.ga_time_scale_var.get())),
+                    penalties=self._current_live_penalties(),
+                )
+                if started:
+                    self.log(f"Live best policy replay started on {run_id}.")
+                else:
+                    self.log("Could not start live best replay. Ensure run is Selenium-backed and map is active.")
+            else:
+                self.log("No best genome is available yet for live replay.")
         else:
             fallback = self.browser.pick_main_run_id()
             if fallback is not None and fallback != run_id:
                 ok2 = self.browser.focus_and_prepare_run(run_id=fallback, track=track, show_instructions=True)
                 if ok2:
                     self.log(f"Showing fallback browser window: {fallback} (track={track}).")
+                    if self.global_best is not None and self.global_best.genome:
+                        started = self.browser.start_live_best_playback(
+                            run_id=fallback,
+                            genome=self.global_best.genome,
+                            track=track,
+                            time_scale=max(1.0, float(self.ga_time_scale_var.get())),
+                            penalties=self._current_live_penalties(),
+                        )
+                        if started:
+                            self.log(f"Live best policy replay started on {fallback}.")
                     return
             self.log(f"Could not focus/prepare {run_id} automatically.")
 
@@ -2547,6 +4820,8 @@ class ControlCenterGUI:
         self.global_best = None
         self.latest_snapshot = None
         self.resume_snapshot = None
+        self.real_eval_run_id = None
+        self.real_eval_prepared = False
 
         self.gen_var.set("-")
         self.candidate_var.set("-")
@@ -2766,6 +5041,7 @@ class ControlCenterGUI:
             self.trainer_state_var.set("Trainer: idle")
             self.start_train_btn.configure(state=tk.NORMAL)
             self.stop_train_btn.configure(state=tk.DISABLED)
+            self.real_eval_prepared = False
             if update.endless_mode:
                 self.eta_var.set("Endless mode")
             elif update.eta_seconds is not None:
@@ -2779,6 +5055,7 @@ class ControlCenterGUI:
             self.trainer_state_var.set("Trainer: error")
             self.start_train_btn.configure(state=tk.NORMAL)
             self.stop_train_btn.configure(state=tk.DISABLED)
+            self.real_eval_prepared = False
             self.log(f"Trainer error: {update.message}")
 
     def _append_history(self, bucket: str, value: float, *, index: int | None = None) -> None:
@@ -2800,7 +5077,175 @@ class ControlCenterGUI:
 
     # ---------- graphs ----------
 
+    @staticmethod
+    def _resample_polyline(points: list[tuple[float, float]], samples: int) -> list[tuple[float, float]]:
+        if not points:
+            return []
+        if len(points) == 1:
+            return [points[0] for _ in range(max(1, samples))]
+        count = max(2, int(samples))
+
+        seg_lengths: list[float] = []
+        total_len = 0.0
+        for i in range(len(points) - 1):
+            dx = float(points[i + 1][0]) - float(points[i][0])
+            dy = float(points[i + 1][1]) - float(points[i][1])
+            seg = math.hypot(dx, dy)
+            seg_lengths.append(seg)
+            total_len += seg
+        if total_len <= 1e-9:
+            return [points[0] for _ in range(count)]
+
+        out: list[tuple[float, float]] = []
+        step = total_len / float(count - 1)
+        seg_idx = 0
+        seg_start_dist = 0.0
+        for sample_idx in range(count):
+            target_dist = min(total_len, sample_idx * step)
+            while (
+                seg_idx < len(seg_lengths) - 1
+                and seg_start_dist + seg_lengths[seg_idx] < target_dist
+            ):
+                seg_start_dist += seg_lengths[seg_idx]
+                seg_idx += 1
+            seg_len = max(1e-9, seg_lengths[seg_idx])
+            t = (target_dist - seg_start_dist) / seg_len
+            ax, ay = points[seg_idx]
+            bx, by = points[seg_idx + 1]
+            out.append((float(ax) + (float(bx) - float(ax)) * t, float(ay) + (float(by) - float(ay)) * t))
+        return out
+
+    def _draw_summer1_overlay(self) -> None:
+        if not hasattr(self, "canvas_summer1_overlay"):
+            return
+
+        canvas = self.canvas_summer1_overlay
+        width = max(640, canvas.winfo_width() or int(canvas["width"]))
+        height = max(220, canvas.winfo_height() or int(canvas["height"]))
+        canvas.delete("all")
+        canvas.configure(background="#081015")
+
+        left = 24
+        right = 24
+        top = 26
+        bottom = 22
+        plot_w = width - left - right
+        plot_h = height - top - bottom
+
+        for gx in range(6):
+            x = left + (plot_w * gx / 5.0)
+            canvas.create_line(x, top, x, top + plot_h, fill="#102330")
+        for gy in range(5):
+            y = top + (plot_h * gy / 4.0)
+            canvas.create_line(left, y, left + plot_w, y, fill="#102330")
+
+        points = self.summer1_overlay_points
+        if not points or len(points) < 2:
+            canvas.create_text(20, 20, text="Overlay unavailable", fill="#8fb6c7", anchor="nw")
+            return
+
+        def xy(point: tuple[float, float]) -> tuple[float, float]:
+            return (
+                left + float(point[0]) * plot_w,
+                top + (1.0 - float(point[1])) * plot_h,
+            )
+
+        base_coords: list[float] = []
+        for pt in points:
+            px, py = xy(pt)
+            base_coords.extend([px, py])
+
+        canvas.create_line(
+            *base_coords,
+            fill="#1b3240",
+            width=16,
+            smooth=True,
+            capstyle=tk.ROUND,
+            joinstyle=tk.ROUND,
+        )
+        canvas.create_line(
+            *base_coords,
+            fill="#355d6a",
+            width=6,
+            smooth=True,
+            capstyle=tk.ROUND,
+            joinstyle=tk.ROUND,
+        )
+
+        cp_major = [0, 24, 48, 72, 96, 120]
+        span = max(1, len(points) - 2)
+        for cp in cp_major:
+            idx = min(span, max(0, int(round((cp / 120.0) * span))))
+            px, py = xy(points[idx])
+            canvas.create_oval(px - 2, py - 2, px + 2, py + 2, fill="#5f8ea1", outline="")
+
+        best_checkpoint = 0
+        best_progress_pct = 0.0
+        best_time_label = "time: -"
+        if self.global_best is not None:
+            m = self.global_best.metrics
+            best_checkpoint = max(0, min(120, int(m.max_checkpoint)))
+            best_progress_pct = max(0.0, min(100.0, float(m.track_progress_pct)))
+            if m.finish_frame is not None:
+                best_time_label = f"time: {m.finish_frame / 60.0:.2f}s finish"
+            elif m.avg_speed > 0.001 and best_progress_pct > 0.0:
+                distance_units = 1200.0 * (best_progress_pct / 100.0)
+                elapsed_s = distance_units / max(1.0, float(m.avg_speed))
+                best_time_label = f"time: {elapsed_s:.2f}s to current best distance"
+        else:
+            cp_hist = self.history.get("checkpoint", [])
+            if cp_hist:
+                try:
+                    best_checkpoint = max(0, min(120, int(round(cp_hist[-1][1]))))
+                    best_progress_pct = (best_checkpoint / 120.0) * 100.0
+                except Exception:
+                    best_checkpoint = 0
+                    best_progress_pct = 0.0
+
+        progress_ratio = max(0.0, min(1.0, best_checkpoint / 120.0))
+        progress_idx = min(span, max(0, int(round(progress_ratio * span))))
+        if progress_idx > 0:
+            run_coords: list[float] = []
+            for pt in points[: progress_idx + 1]:
+                px, py = xy(pt)
+                run_coords.extend([px, py])
+            canvas.create_line(
+                *run_coords,
+                fill="#74efff",
+                width=7,
+                smooth=True,
+                capstyle=tk.ROUND,
+                joinstyle=tk.ROUND,
+            )
+            ex, ey = xy(points[progress_idx])
+            canvas.create_oval(ex - 5, ey - 5, ex + 5, ey + 5, fill="#74efff", outline="#dffcff")
+            canvas.create_text(
+                min(width - 10, ex + 10),
+                max(14, ey - 12),
+                text=best_time_label,
+                fill="#b5f6ff",
+                anchor="sw",
+                font=("Menlo", 9, "bold"),
+            )
+
+        sx, sy = xy(points[0])
+        fx, fy = xy(points[span])
+        canvas.create_oval(sx - 6, sy - 6, sx + 6, sy + 6, fill="#7ee6a6", outline="#d7ffe7")
+        canvas.create_text(sx + 10, sy - 10, text="START", fill="#aaf7c4", anchor="sw", font=("Menlo", 9, "bold"))
+        canvas.create_oval(fx - 6, fy - 6, fx + 6, fy + 6, fill="#ffb58e", outline="#ffe1d4")
+        canvas.create_text(fx + 10, fy + 12, text="FINISH", fill="#ffd8c2", anchor="nw", font=("Menlo", 9, "bold"))
+
+        canvas.create_text(
+            left,
+            8,
+            text=f"Summer1 overlay  |  best distance: CP {best_checkpoint}/120 ({best_progress_pct:.1f}%)  |  {best_time_label}",
+            fill="#9ec0cd",
+            anchor="nw",
+            font=("Helvetica", 10, "bold"),
+        )
+
     def _draw_all_graphs(self) -> None:
+        self._draw_summer1_overlay()
         self._draw_chart(
             self.canvas_fitness,
             title="Best Fitness",
@@ -3106,6 +5551,7 @@ class ControlCenterGUI:
             set_if(self.ga_population_var, "population")
             set_if(self.ga_generations_var, "generations")
             set_if(self.ga_endless_mode_var, "endless_mode")
+            set_if(self.ga_real_mode_var, "real_mode")
             set_if(self.ga_eval_seconds_var, "eval_seconds")
             set_if(self.ga_time_scale_var, "time_scale")
             set_if(self.ga_mutation_rate_var, "mutation_rate")
@@ -3156,8 +5602,9 @@ class ControlCenterGUI:
         self.global_best = None
         if isinstance(best, dict):
             try:
-                genome = [float(v) for v in best["genome"]]
-                if len(genome) == PythonGATrainer.GENOME_SIZE:
+                genome_raw = [float(v) for v in best["genome"]]
+                if len(genome_raw) >= PythonGATrainer.GENOME_SIZE:
+                    genome = genome_raw[: PythonGATrainer.GENOME_SIZE]
                     best_checkpoint = int(best.get("max_checkpoint", 0))
                     derived_cleared = max(0, min(10, best_checkpoint // 12))
                     if derived_cleared >= 10:
@@ -3390,23 +5837,34 @@ class ControlCenterGUI:
     # ---------- main loop ----------
 
     def _tick_poll_events(self) -> None:
-        while True:
-            try:
-                message = self.log_events.get_nowait()
-            except queue.Empty:
-                break
-            self.log(message)
+        try:
+            while True:
+                try:
+                    message = self.log_events.get_nowait()
+                except queue.Empty:
+                    break
+                self.log(message)
 
-        while True:
-            try:
-                update = self.events.get_nowait()
-            except queue.Empty:
-                break
-            self._consume_update(update)
+            while True:
+                try:
+                    update = self.events.get_nowait()
+                except queue.Empty:
+                    break
+                self._consume_update(update)
 
-        self.instances_live_var.set(f"Run instances alive: {self.browser.running_count()}")
-        self._refresh_instance_progress_panel()
-        self.root.after(140, self._tick_poll_events)
+            self.instances_live_var.set(f"Run instances alive: {self.browser.running_count()}")
+            self._refresh_instance_progress_panel()
+        except Exception as err:
+            try:
+                self.log(f"UI poll loop error: {err}")
+                self.log(traceback.format_exc().rstrip())
+            except Exception:
+                pass
+        finally:
+            try:
+                self.root.after(140, self._tick_poll_events)
+            except Exception:
+                pass
 
     def on_close(self) -> None:
         try:
@@ -3431,6 +5889,7 @@ class ControlCenterGUI:
     def run(self) -> None:
         self.log("Control center ready. Use Launch tab to open individual game windows.")
         self.log("Python GA trainer is on the Trainer tab. Progress saves to progress/<track>/.")
+        self.log(f"Persistent log file: {os.path.relpath(self.log_file_path, self.project_dir)}")
         self.root.mainloop()
 
 
