@@ -1,2 +1,14 @@
+# Python caches
 __pycache__/
 *.pyc
+
+# Local IDE/system files
+.DS_Store
+.idea/
+
+# Runtime training artifacts
+progress/
+autosaves/
+
+# Local exploratory assets
+*.log
