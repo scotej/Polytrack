@@ -4255,6 +4255,7 @@ class ControlCenterGUI:
         self.autosave_max_count_var = tk.IntVar(value=20)
 
         self.save_label_var = tk.StringVar(value="summer1_session")
+        self._cached_hardware_profile: tuple[int, float, bool] | None = None
         self.real_eval_run_id: str | None = None
         self.real_eval_run_ids: list[str] = []
         self.real_eval_prepared_by_run: dict[str, bool] = {}
@@ -4821,20 +4822,95 @@ class ControlCenterGUI:
         return 8.0
 
     def _hardware_profile(self) -> tuple[int, float, bool]:
+        cached = self._cached_hardware_profile
+        if cached is not None:
+            return cached
         cores = max(2, int(os.cpu_count() or 8))
         ram_gb = max(2.0, min(512.0, float(self._detect_total_ram_gb())))
         apple_silicon = platform.system().lower() == "darwin" and platform.machine().lower() in {"arm64", "aarch64"}
-        return cores, ram_gb, apple_silicon
+        self._cached_hardware_profile = (cores, ram_gb, apple_silicon)
+        return self._cached_hardware_profile
 
     def _recommended_parallel_eval_limit(self) -> int:
-        cores, ram_gb, _apple_silicon = self._hardware_profile()
-        if ram_gb <= 8.8:
-            return max(1, min(6, max(1, cores - 2)))
-        if ram_gb <= 12.5:
-            return max(1, min(8, max(1, cores - 1)))
-        if ram_gb <= 18.0:
-            return max(1, min(10, max(1, cores)))
-        return max(1, min(12, max(1, cores + 1)))
+        cores, ram_gb, apple_silicon = self._hardware_profile()
+        reserve_gb = 3.2 if ram_gb <= 8.8 else (3.8 if ram_gb <= 16.0 else 4.5)
+        per_window_gb = 0.92 if ram_gb <= 8.8 else (0.82 if ram_gb <= 16.0 else 0.75)
+        ram_budget = max(1.0, ram_gb - reserve_gb)
+        max_by_ram = max(1, int(ram_budget / max(0.35, per_window_gb)))
+
+        cpu_headroom = 2 if ram_gb <= 8.8 else 1
+        max_by_cpu = max(1, cores - cpu_headroom)
+        if apple_silicon and ram_gb <= 8.8:
+            max_by_cpu = min(max_by_cpu, 6)
+
+        return max(1, min(12, max_by_ram, max_by_cpu))
+
+    def _hardware_scaled_training_params(self, *, windows: int | None = None) -> dict[str, float | int]:
+        _cores, ram_gb, apple_silicon = self._hardware_profile()
+        recommended_windows = self._recommended_parallel_eval_limit()
+        if windows is None:
+            effective_windows = recommended_windows
+        else:
+            effective_windows = max(1, min(12, int(windows)))
+        effective_windows = min(effective_windows, recommended_windows)
+
+        low_mem = ram_gb <= 8.8
+        mid_mem = (ram_gb > 8.8) and (ram_gb <= 12.5)
+
+        if low_mem:
+            pop_per_worker = 10
+            pop_cap = 84
+            eval_seconds = 8.3
+            time_scale = 8.6
+            mutation_rate = 0.12
+            mutation_sigma = 0.36
+        elif mid_mem:
+            pop_per_worker = 11
+            pop_cap = 124
+            eval_seconds = 8.9
+            time_scale = 8.2
+            mutation_rate = 0.11
+            mutation_sigma = 0.34
+        else:
+            pop_per_worker = 12
+            pop_cap = 176
+            eval_seconds = 9.3
+            time_scale = 7.8
+            mutation_rate = 0.10
+            mutation_sigma = 0.32
+
+        if effective_windows >= 6:
+            eval_seconds = max(6.8, eval_seconds - 0.5)
+            time_scale = min(10.5, time_scale + 0.4)
+        elif effective_windows <= 3:
+            eval_seconds = min(10.8, eval_seconds + 0.4)
+
+        if apple_silicon and low_mem:
+            mutation_sigma = max(0.30, mutation_sigma - 0.01)
+
+        population = max(24, min(pop_cap, int(effective_windows * pop_per_worker)))
+        elites = max(2, min(16, population // (20 if low_mem else 18)))
+
+        return {
+            "windows": int(effective_windows),
+            "population": int(population),
+            "elites": int(elites),
+            "eval_seconds": float(eval_seconds),
+            "time_scale": float(time_scale),
+            "mutation_rate": float(mutation_rate),
+            "mutation_sigma": float(mutation_sigma),
+        }
+
+    def _scale_config_for_hardware(self, *, cfg: GAConfig, worker_windows: int) -> GAConfig:
+        scaled = self._hardware_scaled_training_params(windows=worker_windows)
+        raw = asdict(cfg)
+        raw["population"] = int(scaled["population"])
+        raw["elites"] = int(scaled["elites"])
+        raw["eval_seconds"] = float(scaled["eval_seconds"])
+        raw["time_scale"] = float(scaled["time_scale"])
+        raw["mutation_rate"] = float(scaled["mutation_rate"])
+        raw["mutation_sigma"] = float(scaled["mutation_sigma"])
+        return GAConfig(**raw).normalized()
 
     def _collect_launch(self) -> tuple[str, int, str] | None:
         track = ProgressStore.sanitize_track(self.track_var.get())
@@ -4846,13 +4922,14 @@ class ControlCenterGUI:
             messagebox.showerror("Invalid instances", "Instances must be an integer.")
             return None
         runs = max(1, min(12, runs))
-        self.instances_var.set(runs)
         recommended_limit = self._recommended_parallel_eval_limit()
         if runs > recommended_limit:
             self.log(
-                f"Hardware note: {runs} instances requested, but this machine is usually fastest around "
-                f"{recommended_limit} parallel Selenium evaluators."
+                f"Hardware scaling: clamping requested instances from {runs} to {recommended_limit} "
+                "for stable throughput on this machine."
             )
+            runs = recommended_limit
+        self.instances_var.set(runs)
 
         browser = self.browser_var.get().strip() or "auto"
         return track, runs, browser
@@ -4961,16 +5038,14 @@ class ControlCenterGUI:
 
     def apply_recommended_settings(self) -> None:
         cores, ram_gb, apple_silicon = self._hardware_profile()
-        windows = self._recommended_parallel_eval_limit()
-        if apple_silicon and ram_gb <= 8.8:
-            # Stable overnight profile for 8 GB Apple Silicon.
-            windows = min(windows, 6)
-        population = max(24, min(160, windows * 11))
-        elites = max(2, min(12, population // 18))
-        eval_seconds = 8.2 if ram_gb <= 8.8 else 9.2
-        time_scale = 9.0 if ram_gb <= 8.8 else 8.0
-        mutation_rate = 0.12 if ram_gb <= 8.8 else 0.11
-        mutation_sigma = 0.36 if ram_gb <= 8.8 else 0.34
+        scaled = self._hardware_scaled_training_params(windows=self._recommended_parallel_eval_limit())
+        windows = int(scaled["windows"])
+        population = int(scaled["population"])
+        elites = int(scaled["elites"])
+        eval_seconds = float(scaled["eval_seconds"])
+        time_scale = float(scaled["time_scale"])
+        mutation_rate = float(scaled["mutation_rate"])
+        mutation_sigma = float(scaled["mutation_sigma"])
 
         self.instances_var.set(windows)
         self.browser_var.set("auto")
@@ -4999,7 +5074,9 @@ class ControlCenterGUI:
             "Applied hardware-aware recommendations: "
             f"cores={cores}, ram={ram_gb:.1f}GB, "
             f"windows={windows} (run1 visible + workers headless), population={population}, elites={elites}, "
-            f"eval_seconds={eval_seconds:.1f}, time_scale={time_scale:.1f}, endless mode=on, real telemetry mode=on."
+            f"eval_seconds={eval_seconds:.1f}, time_scale={time_scale:.1f}, "
+            f"mutation_rate={mutation_rate:.3f}, mutation_sigma={mutation_sigma:.3f}, "
+            f"{'apple-silicon profile' if apple_silicon else 'generic profile'}, endless mode=on."
         )
 
     @staticmethod
@@ -5513,6 +5590,21 @@ class ControlCenterGUI:
                         f"to match hardware limits."
                     )
                     run_ids = run_ids[:max_effective_workers]
+                tuned_cfg = self._scale_config_for_hardware(cfg=cfg, worker_windows=len(run_ids))
+                if tuned_cfg != cfg:
+                    cfg = tuned_cfg
+                    self.ga_population_var.set(cfg.population)
+                    self.ga_eval_seconds_var.set(cfg.eval_seconds)
+                    self.ga_time_scale_var.set(cfg.time_scale)
+                    self.ga_mutation_rate_var.set(cfg.mutation_rate)
+                    self.ga_mutation_sigma_var.set(cfg.mutation_sigma)
+                    self.ga_elites_var.set(cfg.elites)
+                    self.log(
+                        "Runtime hardware scaling applied: "
+                        f"workers={len(run_ids)}, population={cfg.population}, elites={cfg.elites}, "
+                        f"eval_seconds={cfg.eval_seconds:.1f}, time_scale={cfg.time_scale:.1f}, "
+                        f"mutation_rate={cfg.mutation_rate:.3f}, mutation_sigma={cfg.mutation_sigma:.3f}"
+                    )
                 self.real_eval_run_id = run_ids[0]
                 self.real_eval_run_ids = list(run_ids)
 
@@ -6091,8 +6183,17 @@ class ControlCenterGUI:
             series[-1] = (used_index, value)
         else:
             series.append((used_index, value))
-        if len(series) > self.HISTORY_MAX:
-            del series[: len(series) - self.HISTORY_MAX]
+        history_limit = self._history_limit()
+        if len(series) > history_limit:
+            del series[: len(series) - history_limit]
+
+    def _history_limit(self) -> int:
+        _cores, ram_gb, _apple_silicon = self._hardware_profile()
+        if ram_gb <= 8.8:
+            return min(self.HISTORY_MAX, 260)
+        if ram_gb <= 12.5:
+            return min(self.HISTORY_MAX, 320)
+        return self.HISTORY_MAX
 
     # ---------- graphs ----------
 
@@ -6607,8 +6708,9 @@ class ControlCenterGUI:
                         continue
                     if idx > 0 and math.isfinite(val):
                         parsed[key].append((idx, val))
-                if len(parsed[key]) > self.HISTORY_MAX:
-                    parsed[key] = parsed[key][-self.HISTORY_MAX :]
+                history_limit = self._history_limit()
+                if len(parsed[key]) > history_limit:
+                    parsed[key] = parsed[key][-history_limit:]
             self.history = parsed
             max_idx = 0
             for series in parsed.values():
@@ -6866,8 +6968,12 @@ class ControlCenterGUI:
 
     def _tick_poll_events(self) -> None:
         try:
+            _cores, ram_gb, _apple_silicon = self._hardware_profile()
+            low_mem = ram_gb <= 8.8
+            log_drain_cap = 180 if low_mem else 240
+            update_drain_cap = 140 if low_mem else 180
             drained_logs = 0
-            while drained_logs < 240:
+            while drained_logs < log_drain_cap:
                 try:
                     message = self.log_events.get_nowait()
                 except queue.Empty:
@@ -6876,7 +6982,7 @@ class ControlCenterGUI:
                 drained_logs += 1
 
             drained_updates = 0
-            while drained_updates < 180:
+            while drained_updates < update_drain_cap:
                 try:
                     update = self.events.get_nowait()
                 except queue.Empty:
@@ -6886,7 +6992,10 @@ class ControlCenterGUI:
 
             self.instances_live_var.set(f"Run instances alive: {self.browser.running_count()}")
             now_ts = time.time()
-            refresh_interval_s = 0.85 if (self.trainer_thread is not None and self.trainer_thread.is_alive()) else 0.35
+            if self.trainer_thread is not None and self.trainer_thread.is_alive():
+                refresh_interval_s = 1.05 if low_mem else 0.85
+            else:
+                refresh_interval_s = 0.55 if low_mem else 0.35
             if (now_ts - float(self._last_instance_panel_refresh_ts)) >= refresh_interval_s:
                 self._refresh_instance_progress_panel()
                 self._last_instance_panel_refresh_ts = now_ts
@@ -6898,7 +7007,8 @@ class ControlCenterGUI:
                 pass
         finally:
             try:
-                self.root.after(180, self._tick_poll_events)
+                poll_ms = 220 if self._hardware_profile()[1] <= 8.8 else 180
+                self.root.after(poll_ms, self._tick_poll_events)
             except Exception:
                 pass
 
@@ -6923,8 +7033,15 @@ class ControlCenterGUI:
         self.root.destroy()
 
     def run(self) -> None:
+        cores, ram_gb, apple_silicon = self._hardware_profile()
+        recommended_workers = self._recommended_parallel_eval_limit()
         self.log("Control center ready. Use Launch tab to open individual game windows.")
         self.log("Python GA trainer is on the Trainer tab. Progress saves to progress/<track>/.")
+        self.log(
+            "Hardware profile: "
+            f"cores={cores}, ram={ram_gb:.1f}GB, arch={'apple-silicon' if apple_silicon else platform.machine()}, "
+            f"recommended_parallel_windows={recommended_workers}"
+        )
         self.log(f"Persistent log file: {os.path.relpath(self.log_file_path, self.project_dir)}")
         self.log(f"Structured error log: {os.path.relpath(self.error_log_path, self.project_dir)}")
         self.root.mainloop()
