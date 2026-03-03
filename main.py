@@ -34,6 +34,9 @@ import tkinter as tk
 import urllib.parse
 import urllib.request
 import webbrowser
+from concurrent.futures import FIRST_COMPLETED
+from concurrent.futures import ThreadPoolExecutor
+from concurrent.futures import wait
 from dataclasses import asdict
 from dataclasses import dataclass
 from dataclasses import field
@@ -310,6 +313,9 @@ class BrowserRunManager:
         self.runs: dict[str, RunWindow] = {}
         self.selenium_drivers: dict[str, object] = {}
         self.live_eval_counts: dict[str, int] = {}
+        self.live_eval_counts_lock = threading.Lock()
+        # Keep automation in the background unless an explicit UI action asks to focus.
+        self.allow_window_activation = False
 
     def _set_run_state(
         self,
@@ -643,16 +649,40 @@ class BrowserRunManager:
                     pass
             return sent
 
-        def step_click(*, prefer_exit: bool = False) -> tuple[list[str], dict[str, object] | None]:
+        def step_click(*, allow_play: bool = True) -> tuple[list[str], dict[str, object] | None]:
             try:
                 result = driver.execute_script(
                     """
-                    return (function(trackLabel, preferExit){
+                    return (function(trackLabel, allowPlay){
                       function norm(value) {
                         return String(value || "")
                           .toLowerCase()
                           .replace(/\\s+/g, " ")
                           .trim();
+                      }
+                      function uiPayload(
+                        actions,
+                        uiTexts,
+                        leaderboardButtons,
+                        selectedOpponents,
+                        opponentSelectionChanged,
+                        hasWatchButton,
+                        hasPlayButton,
+                        likelyTrackBrowser
+                      ) {
+                        return {
+                          actions: actions,
+                          ui: {
+                            buttonTexts: uiTexts.slice(0, 18),
+                            count: uiTexts.length,
+                            opponentsVisible: leaderboardButtons.length,
+                            opponentsSelected: selectedOpponents,
+                            opponentSelectionChanged: opponentSelectionChanged,
+                            hasWatchButton: hasWatchButton,
+                            hasPlayButton: hasPlayButton,
+                            likelyTrackBrowser: !!likelyTrackBrowser,
+                          },
+                        };
                       }
                       function visible(el) {
                         if (!el || !el.isConnected) {
@@ -720,6 +750,11 @@ class BrowserRunManager:
                           uiTexts.push(t);
                         }
                       }
+                      var likelyTrackBrowser = (
+                        uiTexts.indexOf("official tracks") >= 0 ||
+                        uiTexts.indexOf("community tracks") >= 0 ||
+                        uiTexts.indexOf("custom tracks") >= 0
+                      );
                       var leaderboardButtons = [];
                       for (var lb = 0; lb < candidates.length; lb += 1) {
                         var candidate = candidates[lb];
@@ -733,12 +768,14 @@ class BrowserRunManager:
                       }
                       var selectedOpponents = 0;
                       var opponentSelectionChanged = false;
-                      for (var so = 0; so < leaderboardButtons.length; so += 1) {
-                        if (norm(leaderboardButtons[so].className || "").indexOf("selected") >= 0) {
-                          selectedOpponents += 1;
+                      if (!likelyTrackBrowser) {
+                        for (var so = 0; so < leaderboardButtons.length; so += 1) {
+                          if (norm(leaderboardButtons[so].className || "").indexOf("selected") >= 0) {
+                            selectedOpponents += 1;
+                          }
                         }
                       }
-                      if (leaderboardButtons.length > 0 && selectedOpponents < 3) {
+                      if (!likelyTrackBrowser && leaderboardButtons.length > 0 && selectedOpponents < 3) {
                         for (var pick = 0; pick < leaderboardButtons.length && selectedOpponents < 3; pick += 1) {
                           var entry = leaderboardButtons[pick];
                           if (norm(entry.className || "").indexOf("selected") >= 0) {
@@ -768,7 +805,7 @@ class BrowserRunManager:
                           hasPlayButton = true;
                         }
                       }
-                      var canPressPlay = !(leaderboardButtons.length > 0 && selectedOpponents <= 0);
+                      var canPressPlay = !(!likelyTrackBrowser && leaderboardButtons.length > 0 && selectedOpponents <= 0);
                       if (opponentSelectionChanged) {
                         // Let selection state settle for one cycle before pressing play.
                         canPressPlay = false;
@@ -777,15 +814,6 @@ class BrowserRunManager:
                         // Track detail/replay UI is still initializing opponents; avoid triggering replay too early.
                         canPressPlay = false;
                       }
-                      if (preferExit) {
-                        var exitAction = clickFirst(function(text) {
-                          return text === "exit" || text === "back" || text === "quit";
-                        }, candidates);
-                        if (exitAction) {
-                          actions.push("exit:" + exitAction);
-                        }
-                      }
-
                       var modalAction = clickFirst(function(text) {
                         return (
                           text === "continue" ||
@@ -799,23 +827,55 @@ class BrowserRunManager:
                       }, candidates);
                       if (modalAction) {
                         actions.push("modal:" + modalAction);
+                        return uiPayload(
+                          actions,
+                          uiTexts,
+                          leaderboardButtons,
+                          selectedOpponents,
+                          opponentSelectionChanged,
+                          hasWatchButton,
+                          hasPlayButton,
+                          likelyTrackBrowser
+                        );
                       }
 
-                      var official = clickFirst(function(text) {
+                      var official = !likelyTrackBrowser ? clickFirst(function(text) {
                         return text.indexOf("official tracks") >= 0;
-                      }, candidates);
+                      }, candidates) : null;
                       if (official) {
                         actions.push("official:" + official);
+                        return uiPayload(
+                          actions,
+                          uiTexts,
+                          leaderboardButtons,
+                          selectedOpponents,
+                          opponentSelectionChanged,
+                          hasWatchButton,
+                          hasPlayButton,
+                          likelyTrackBrowser
+                        );
                       }
 
-                      var trackPick = clickFirst(function(text) {
-                        return text === target || text.indexOf(target) >= 0;
-                      }, candidates);
+                      var trackPick = likelyTrackBrowser
+                        ? clickFirst(function(text) {
+                            return text === target || text.indexOf(target) === 0;
+                          }, candidates)
+                        : null;
                       if (trackPick) {
                         actions.push("track:" + trackPick);
+                        return uiPayload(
+                          actions,
+                          uiTexts,
+                          leaderboardButtons,
+                          selectedOpponents,
+                          opponentSelectionChanged,
+                          hasWatchButton,
+                          hasPlayButton,
+                          likelyTrackBrowser
+                        );
                       }
 
-                      var classPlay = canPressPlay
+                      var classPlay = (allowPlay !== false) && canPressPlay
                         ? clickFirst(function(text, button) {
                             var cls = norm(button.className || "");
                             return text === "play" && cls.indexOf("play") >= 0;
@@ -823,33 +883,51 @@ class BrowserRunManager:
                         : null;
                       if (classPlay) {
                         actions.push("play-class:" + classPlay);
+                        return uiPayload(
+                          actions,
+                          uiTexts,
+                          leaderboardButtons,
+                          selectedOpponents,
+                          opponentSelectionChanged,
+                          hasWatchButton,
+                          hasPlayButton,
+                          likelyTrackBrowser
+                        );
                       }
 
-                      var playMain = canPressPlay
+                      var playMain = (allowPlay !== false) && canPressPlay
                         ? clickFirst(function(text) {
                             return text === "play";
                           }, candidates)
                         : null;
                       if (playMain) {
                         actions.push("play-main:" + playMain);
+                        return uiPayload(
+                          actions,
+                          uiTexts,
+                          leaderboardButtons,
+                          selectedOpponents,
+                          opponentSelectionChanged,
+                          hasWatchButton,
+                          hasPlayButton,
+                          likelyTrackBrowser
+                        );
                       }
 
-                      return {
-                        actions: actions,
-                        ui: {
-                          buttonTexts: uiTexts.slice(0, 18),
-                          count: uiTexts.length,
-                          opponentsVisible: leaderboardButtons.length,
-                          opponentsSelected: selectedOpponents,
-                          opponentSelectionChanged: opponentSelectionChanged,
-                          hasWatchButton: hasWatchButton,
-                          hasPlayButton: hasPlayButton,
-                        },
-                      };
-                    })(arguments[0]);
+                      return uiPayload(
+                        actions,
+                        uiTexts,
+                        leaderboardButtons,
+                        selectedOpponents,
+                        opponentSelectionChanged,
+                        hasWatchButton,
+                        hasPlayButton,
+                        likelyTrackBrowser
+                      );
+                    })(arguments[0], arguments[1]);
                     """,
                     track_label,
-                    bool(prefer_exit),
+                    bool(allow_play),
                 )
             except Exception:
                 return [], None
@@ -877,6 +955,7 @@ class BrowserRunManager:
         last_ui: dict[str, object] | None = None
         cycle = 0
         watch_exit_cycles = 0
+        play_cooldown_until = 0.0
         last_escape_at = 0.0
         while time.time() < deadline:
             cycle += 1
@@ -886,80 +965,34 @@ class BrowserRunManager:
             if ok:
                 return True
 
-            ui_texts: list[str] = []
-            if isinstance(last_ui, dict):
-                maybe = last_ui.get("buttonTexts")
-                if isinstance(maybe, list):
-                    ui_texts = [str(item).strip().lower() for item in maybe if str(item).strip()]
-            prior_watch_exit = ("watch" in ui_texts) and ("exit" in ui_texts)
-
             # In-page click path first so play gating is based on current DOM, not stale state.
             clicked = False
-            actions, ui = step_click(prefer_exit=(prior_watch_exit and watch_exit_cycles >= 6))
+            actions, ui = step_click(allow_play=(time.time() >= play_cooldown_until))
             if actions:
                 last_actions.extend(actions[-6:])
                 clicked = True
+                now_ts = time.time()
+                if any(str(action).startswith("track:") for action in actions):
+                    # Give track detail UI time to render opponent controls before play.
+                    play_cooldown_until = max(play_cooldown_until, now_ts + 3.2)
+                if any(str(action).startswith("opponent-select:") for action in actions):
+                    play_cooldown_until = max(play_cooldown_until, now_ts + 0.7)
+                if any(str(action).startswith("key:escape") for action in actions):
+                    play_cooldown_until = max(play_cooldown_until, now_ts + 1.8)
             if isinstance(ui, dict):
                 last_ui = ui
 
             ui_texts = []
-            opponents_visible = 0
-            opponents_selected = 0
-            opponent_selection_changed = False
-            has_watch_button = False
-            has_play_button = False
             if isinstance(last_ui, dict):
                 maybe = last_ui.get("buttonTexts")
                 if isinstance(maybe, list):
                     ui_texts = [str(item).strip().lower() for item in maybe if str(item).strip()]
-                ov = last_ui.get("opponentsVisible")
-                os = last_ui.get("opponentsSelected")
-                osc = last_ui.get("opponentSelectionChanged")
-                hwb = last_ui.get("hasWatchButton")
-                hpb = last_ui.get("hasPlayButton")
-                if isinstance(ov, (int, float)):
-                    opponents_visible = max(0, int(ov))
-                if isinstance(os, (int, float)):
-                    opponents_selected = max(0, int(os))
-                if isinstance(osc, bool):
-                    opponent_selection_changed = osc
-                if isinstance(hwb, bool):
-                    has_watch_button = hwb
-                if isinstance(hpb, bool):
-                    has_play_button = hpb
 
             has_watch_exit = ("watch" in ui_texts) and ("exit" in ui_texts)
             watch_exit_cycles = (watch_exit_cycles + 1) if has_watch_exit else 0
 
-            allow_play_clicks = bool(last_ui is not None) and not (
-                opponents_visible > 0 and opponents_selected <= 0
-            )
-            if opponent_selection_changed:
-                allow_play_clicks = False
-            if has_watch_button and has_play_button and opponents_visible <= 0:
-                allow_play_clicks = False
-            if has_watch_exit:
-                allow_play_clicks = False
-
-            # Selenium assists navigation/recovery only. Play clicks are handled by the gated in-page path.
-            if has_watch_exit and watch_exit_cycles >= 4:
-                if click_xpath("//button[normalize-space()='Exit' or normalize-space()='Back' or normalize-space()='Quit']", 0.26):
-                    clicked = True
-                    last_actions.append("selenium:exit-or-back")
-
-            if not has_watch_exit:
-                if click_xpath("//button[contains(.,'Official tracks') or contains(.,'Official Tracks')]", 0.24):
-                    clicked = True
-                    last_actions.append("selenium:official-tracks")
-                if click_xpath(f"//button[contains(normalize-space(.),'{track_label}')]", 0.24):
-                    clicked = True
-                    last_actions.append(f"selenium:track:{track_label}")
-                is_home_play_only = ("play" in ui_texts) and ("official tracks" not in ui_texts)
-                if is_home_play_only and allow_play_clicks and click_xpath("//button[normalize-space()='Play']", 0.22):
-                    clicked = True
-                    last_actions.append("selenium:play-home")
-
-            if has_watch_exit and watch_exit_cycles >= 10 and (time.time() - last_escape_at) >= 2.0:
+            # Keep Selenium recovery minimal; aggressive fallback clicks can cause menu loops.
+            if has_watch_exit and watch_exit_cycles >= 12 and (time.time() - last_escape_at) >= 2.0:
                 if send_escape():
                     clicked = True
                     last_escape_at = time.time()
@@ -1022,6 +1055,7 @@ class BrowserRunManager:
                 ui_diag = None
             self.logger(
                 f"{run_tag}: auto-start failed for {track}; "
+                f"snapshotRunId={last_snapshot.get('runId')} "
                 f"bridgeLoaded={bool(last_snapshot.get('bridgeLoaded'))} "
                 f"msgType={last_snapshot.get('messageType')} "
                 f"active={bool(last_snapshot.get('messageActive'))} "
@@ -1033,7 +1067,8 @@ class BrowserRunManager:
                 f"error={last_snapshot.get('errorStage') or '-'} "
                 f"actions={last_actions or '-'} "
                 f"watchExitCycles={watch_exit_cycles} "
-                f"ui={ui_diag or last_ui or '-'}"
+                f"ui={ui_diag or last_ui or '-'} "
+                f"url={last_snapshot.get('url') or '-'}"
             )
         else:
             self.logger(f"{run_tag}: auto-start failed for {track}: unable to confirm active map telemetry")
@@ -1129,6 +1164,7 @@ class BrowserRunManager:
         track: str,
         show_instructions: bool = True,
         focus_window: bool = True,
+        timeout_s: float = 22.0,
     ) -> bool:
         run = self.runs.get(run_id)
         if run is None:
@@ -1137,7 +1173,7 @@ class BrowserRunManager:
         driver = self.selenium_drivers.get(run_id)
         if driver is not None:
             try:
-                if run.window_handle:
+                if run.window_handle and (focus_window or self.allow_window_activation):
                     driver.switch_to.window(run.window_handle)
             except Exception:
                 pass
@@ -1150,7 +1186,7 @@ class BrowserRunManager:
             started = self._auto_start_track_in_window(
                 driver=driver,
                 track=track,
-                timeout_s=22.0,
+                timeout_s=float(max(4.0, timeout_s)),
                 run_id=run_id,
             )
             if show_instructions:
@@ -1188,11 +1224,12 @@ class BrowserRunManager:
         driver = self.selenium_drivers.get(run_id)
         if driver is None:
             return None
-        try:
-            if run.window_handle:
-                driver.switch_to.window(run.window_handle)
-        except Exception:
-            pass
+        if self.allow_window_activation:
+            try:
+                if run.window_handle:
+                    driver.switch_to.window(run.window_handle)
+            except Exception:
+                pass
         return driver
 
     def _ensure_live_policy_helper(self, *, driver, track: str, penalties: dict[str, float]) -> bool:
@@ -1241,7 +1278,7 @@ class BrowserRunManager:
                   }
 
                   var existing = window.__pyGaLiveHelper;
-                  if (existing && existing.version === 4 && typeof existing.configure === "function") {
+                  if (existing && existing.version === 5 && typeof existing.configure === "function") {
                     existing.configure(trackName, penalties);
                     return { ok: true, reused: true, runId: existing.runId || "run1" };
                   }
@@ -1296,7 +1333,8 @@ class BrowserRunManager:
                     resetFramePenalty: 900,
                     stallFramePenalty: 24,
                     hardFailPenalty: 700000,
-                    offTrackAbortFrames: 180,
+                    offTrackGraceFrames: 24,
+                    offTrackAbortFrames: 520,
                   };
 
                   function configure(track, nextPenalties) {
@@ -1439,11 +1477,31 @@ class BrowserRunManager:
                   }
 
                   function pulseReset() {
+                    // Faster reset path: pulse reset + two quick Tab key presses.
+                    function dispatchTabPulse() {
+                      try {
+                        var evInit = {
+                          bubbles: true,
+                          cancelable: true,
+                          key: "Tab",
+                          code: "Tab",
+                          keyCode: 9,
+                          which: 9,
+                        };
+                        window.dispatchEvent(new KeyboardEvent("keydown", evInit));
+                        window.dispatchEvent(new KeyboardEvent("keyup", evInit));
+                      } catch (err) {}
+                    }
+
                     sendControl({
                       type: "pulse-reset",
-                      ttlMs: 120,
+                      ttlMs: 90,
                       source: "python-ga-live",
                     });
+                    dispatchTabPulse();
+                    setTimeout(function() {
+                      dispatchTabPulse();
+                    }, 70);
                   }
 
                   function setProfileForScale(timeScale) {
@@ -1670,7 +1728,8 @@ class BrowserRunManager:
                     score += metrics.maxSpeed * 24;
                     score -= metrics.collisionCost * 7.5;
                     score -= metrics.airborneFrames * 1.2;
-                    score -= metrics.offTrackFrames * settings.fallFramePenalty;
+                    var offTrackPenaltyFrames = Math.max(0, metrics.offTrackFrames - settings.offTrackGraceFrames);
+                    score -= offTrackPenaltyFrames * settings.fallFramePenalty;
                     score -= metrics.fallEvents * settings.fallEventPenalty;
                     score -= metrics.resetFrames * settings.resetFramePenalty;
                     score -= metrics.stallFrames * settings.stallFramePenalty;
@@ -1867,6 +1926,7 @@ class BrowserRunManager:
                     playLastFrame = -1;
                     setProfileForScale(scale);
                     sendListenerPing();
+                    requestEnsureControl();
                     pulseReset();
                     setTimeout(function() {
                       clearControls();
@@ -1878,6 +1938,7 @@ class BrowserRunManager:
                         return;
                       }
                       sendListenerPing();
+                      requestEnsureControl();
                       readStorageSnapshot();
                       var message = latestTelemetry;
                       if (
@@ -1908,7 +1969,7 @@ class BrowserRunManager:
 
                   configure(trackName, penalties);
                   window.__pyGaLiveHelper = {
-                    version: 4,
+                    version: 5,
                     runId: runId,
                     configure: configure,
                     evaluate: evaluate,
@@ -1946,8 +2007,9 @@ class BrowserRunManager:
         driver = self._driver_for_run(run_id)
         if driver is None:
             return None
-        eval_idx = int(self.live_eval_counts.get(run_id, 0)) + 1
-        self.live_eval_counts[run_id] = eval_idx
+        with self.live_eval_counts_lock:
+            eval_idx = int(self.live_eval_counts.get(run_id, 0)) + 1
+            self.live_eval_counts[run_id] = eval_idx
         log_eval = eval_idx <= 3 or (eval_idx % 25 == 0)
 
         if ensure_started:
@@ -2202,15 +2264,22 @@ class BrowserRunManager:
         if driver is None:
             return False
 
-        try:
-            self._auto_start_track_in_window(
-                driver=driver,
-                track=track,
-                timeout_s=14.0,
-                run_id=run_id,
-            )
-        except Exception:
-            pass
+        # Ensure the run is actually on an active map before starting replay.
+        ready, snapshot = self._wait_for_bridge_active_map(driver=driver, timeout_s=2.0)
+        if not ready:
+            try:
+                self._auto_start_track_in_window(
+                    driver=driver,
+                    track=track,
+                    timeout_s=12.0,
+                    run_id=run_id,
+                )
+            except Exception:
+                pass
+            ready, snapshot = self._wait_for_bridge_active_map(driver=driver, timeout_s=6.0)
+        if not ready:
+            self.logger(f"{run_id}: replay start aborted, map telemetry not active (diag={snapshot})")
+            return False
 
         if not self._ensure_live_policy_helper(driver=driver, track=track, penalties=penalties):
             self.logger(f"{run_id}: failed to install live policy helper for playback")
@@ -2232,16 +2301,94 @@ class BrowserRunManager:
             return False
 
         ok = isinstance(result, dict) and bool(result.get("ok", False))
-        if ok:
-            self._set_run_state(
-                run_id,
-                progress_pct=100.0,
-                status="best-live",
-                detail=f"Playing current best policy live on {track}",
-            )
-        else:
+        if not ok:
             self.logger(f"{run_id}: live playback rejected: {result}")
-        return ok
+            return False
+
+        # Verify replay is truly running and telemetry is alive.
+        verify_deadline = time.time() + 4.5
+        last_state: dict[str, object] | None = None
+        first_frame: int | None = None
+        frame_advanced = False
+        replay_confirmed = False
+        while time.time() < verify_deadline:
+            try:
+                state = driver.execute_script(
+                    """
+                    var runId = arguments[0];
+                    var storageKey = "polytrack_ga_telemetry_latest_v1_" + runId;
+                    var playing = !!(
+                      window.__pyGaLiveHelper &&
+                      typeof window.__pyGaLiveHelper.isPlaying === "function" &&
+                      window.__pyGaLiveHelper.isPlaying()
+                    );
+                    var payload = null;
+                    try {
+                      payload = JSON.parse(localStorage.getItem(storageKey) || "null");
+                    } catch (err) {
+                      payload = null;
+                    }
+                    var msg = payload && payload.message && typeof payload.message === "object" ? payload.message : null;
+                    var cars = msg && Array.isArray(msg.cars) ? msg.cars : [];
+                    var frame = null;
+                    if (cars.length > 0 && typeof cars[0].frames === "number" && isFinite(cars[0].frames)) {
+                      frame = Number(cars[0].frames);
+                    }
+                    var controlReady = !!(
+                      msg &&
+                      (!Object.prototype.hasOwnProperty.call(msg, "controlReady") || msg.controlReady)
+                    );
+                    return {
+                      playing: playing,
+                      active: !!(msg && msg.type === "telemetry" && msg.active),
+                      cars: cars.length,
+                      frame: frame,
+                      controlReady: controlReady,
+                    };
+                    """,
+                    run_id,
+                )
+            except Exception:
+                state = None
+            if isinstance(state, dict):
+                last_state = state
+                playing = bool(state.get("playing", False))
+                active = bool(state.get("active", False))
+                cars = int(state.get("cars", 0)) if isinstance(state.get("cars"), (int, float)) else 0
+                control_ready = bool(state.get("controlReady", False))
+                frame_raw = state.get("frame")
+                frame_now = int(frame_raw) if isinstance(frame_raw, (int, float)) else None
+                if frame_now is not None:
+                    if first_frame is None:
+                        first_frame = frame_now
+                    elif frame_now != first_frame:
+                        frame_advanced = True
+                if playing and active and cars > 0 and control_ready and (frame_now is not None or frame_advanced):
+                    replay_confirmed = True
+                    break
+            time.sleep(0.22)
+
+        if not replay_confirmed:
+            try:
+                driver.execute_script(
+                    """
+                    if (window.__pyGaLiveHelper && typeof window.__pyGaLiveHelper.stopPlayback === "function") {
+                      window.__pyGaLiveHelper.stopPlayback();
+                    }
+                    """,
+                )
+            except Exception:
+                pass
+            self.logger(f"{run_id}: live playback did not become active (state={last_state})")
+            return False
+
+        self._set_run_state(
+            run_id,
+            progress_pct=100.0,
+            status="best-live",
+            detail=f"Playing current best policy live on {track}",
+        )
+        return True
 
     def stop_live_best_playback(self, *, run_id: str) -> bool:
         driver = self._driver_for_run(run_id)
@@ -2314,10 +2461,22 @@ class BrowserRunManager:
         launched: list[RunWindow] = []
         for idx, (run_id, url) in enumerate(urls):
             _ = idx
-            launch_url = self._with_ga_auto_start(url, enabled=False) if auto_start_track else url
+            launch_url = url
             is_headless = bool(headless_workers and self._is_worker_run(run_id))
             profile_dir = tempfile.mkdtemp(prefix=f"polytrack_selenium_{run_id}_")
-            options = webdriver.ChromeOptions()
+            use_edge_driver = bool(
+                spec.name == "edge"
+                and hasattr(webdriver, "Edge")
+                and hasattr(webdriver, "EdgeOptions")
+            )
+            if use_edge_driver:
+                options = webdriver.EdgeOptions()
+                try:
+                    setattr(options, "use_chromium", True)
+                except Exception:
+                    pass
+            else:
+                options = webdriver.ChromeOptions()
             options.binary_location = spec.executable
             options.add_argument(f"--user-data-dir={profile_dir}")
             options.add_argument("--autoplay-policy=no-user-gesture-required")
@@ -2340,11 +2499,17 @@ class BrowserRunManager:
                 options.add_argument(f"--window-position={x_pos},{y_pos}")
 
             # Keep Selenium-run browser stable across environments.
-            options.add_experimental_option("excludeSwitches", ["enable-automation"])
-            options.add_experimental_option("useAutomationExtension", False)
+            try:
+                options.add_experimental_option("excludeSwitches", ["enable-automation"])
+                options.add_experimental_option("useAutomationExtension", False)
+            except Exception:
+                pass
 
             try:
-                driver = webdriver.Chrome(options=options)
+                if use_edge_driver:
+                    driver = webdriver.Edge(options=options)
+                else:
+                    driver = webdriver.Chrome(options=options)
                 driver.get(launch_url)
                 handle = driver.current_window_handle
                 self.selenium_drivers[run_id] = driver
@@ -2415,9 +2580,9 @@ class BrowserRunManager:
                 else:
                     self._set_run_state(
                         run.run_id,
-                        progress_pct=68.0,
+                        progress_pct=100.0,
                         status="manual",
-                        detail=f"Auto-start failed for {track}",
+                        detail=f"Window launched; auto-start failed for {track} (manual start required)",
                     )
                     self.logger(f"{run.run_id}: auto-start failed, manual start may be required")
         else:
@@ -2677,12 +2842,12 @@ class GAConfig:
     mutation_sigma: float = 0.22
     elites: int = 2
 
-    fall_event_penalty: float = 52000.0
-    fall_frame_penalty: float = 4600.0
-    fall_depth_penalty: float = 14000.0
-    reset_frame_penalty: float = 900.0
-    stall_frame_penalty: float = 24.0
-    hard_fail_penalty: float = 700000.0
+    fall_event_penalty: float = 14000.0
+    fall_frame_penalty: float = 220.0
+    fall_depth_penalty: float = 3200.0
+    reset_frame_penalty: float = 160.0
+    stall_frame_penalty: float = 8.0
+    hard_fail_penalty: float = 150000.0
 
     def normalized(self) -> "GAConfig":
         cfg = GAConfig(**asdict(self))
@@ -2798,6 +2963,10 @@ class PythonGATrainer(threading.Thread):
         log_queue: queue.Queue[str],
         stop_event: threading.Event,
         live_evaluator: Callable[[list[float], GAConfig, threading.Event], CandidateMetrics | None] | None = None,
+        live_evaluator_pool: list[
+            Callable[[list[float], GAConfig, threading.Event], CandidateMetrics | None]
+        ]
+        | None = None,
     ) -> None:
         super().__init__(daemon=True)
         self.track = track
@@ -2807,6 +2976,13 @@ class PythonGATrainer(threading.Thread):
         self.log_queue = log_queue
         self.stop_event = stop_event
         self.live_evaluator = live_evaluator
+        self.live_evaluator_pool = [fn for fn in (live_evaluator_pool or []) if callable(fn)]
+        if self.live_evaluator is not None and not self.live_evaluator_pool:
+            self.live_evaluator_pool = [self.live_evaluator]
+        if self.live_evaluator is None and self.live_evaluator_pool:
+            self.live_evaluator = self.live_evaluator_pool[0]
+        self._live_eval_failures = 0
+        self._live_eval_failures_lock = threading.Lock()
 
         # Deterministic hidden objective per track; this makes training behavior stable.
         seed_bytes = hashlib.sha256(self.track.encode("utf-8")).digest()
@@ -2848,6 +3024,89 @@ class PythonGATrainer(threading.Thread):
         if evals_per_min <= 0.001:
             return None
         return (remaining / evals_per_min) * 60.0
+
+    def _record_live_failure(self) -> int:
+        with self._live_eval_failures_lock:
+            self._live_eval_failures += 1
+            return self._live_eval_failures
+
+    def _reset_live_failures(self) -> None:
+        with self._live_eval_failures_lock:
+            self._live_eval_failures = 0
+
+    @staticmethod
+    def _hard_fail_metrics(cfg: GAConfig) -> CandidateMetrics:
+        penalty_total = max(
+            50_000.0,
+            float(cfg.hard_fail_penalty)
+            + float(cfg.fall_event_penalty)
+            + float(cfg.fall_frame_penalty) * 120.0
+            + float(cfg.stall_frame_penalty) * 240.0
+            + float(cfg.reset_frame_penalty) * 20.0,
+        )
+        return CandidateMetrics(
+            fitness=-float(penalty_total),
+            max_checkpoint=0,
+            track_progress_pct=0.0,
+            first_checkpoint_progress_pct=0.0,
+            distance_to_first_checkpoint=1.0,
+            checkpoints_cleared=0,
+            next_checkpoint_index=1,
+            checkpoint_leg_progress_pct=0.0,
+            distance_to_next_checkpoint_pct=100.0,
+            finish_frame=None,
+            avg_speed=0.0,
+            max_speed=0.0,
+            progress_reward=0.0,
+            speed_reward=0.0,
+            checkpoint_reward=0.0,
+            finish_reward=0.0,
+            stability_reward=0.0,
+            penalty_total=float(penalty_total),
+            collision_cost=0.0,
+            airborne_frames=0,
+            off_track_frames=240,
+            fall_events=1,
+            min_y=-9.0,
+            reset_frames=1,
+            stall_frames=240,
+            hard_fail=True,
+        )
+
+    def _evaluate_live_candidate(
+        self,
+        *,
+        evaluator: Callable[[list[float], GAConfig, threading.Event], CandidateMetrics | None] | None,
+        genome: list[float],
+        cfg: GAConfig,
+        candidate_idx: int,
+    ) -> CandidateMetrics:
+        if evaluator is None:
+            self.log_queue.put(
+                "Real mode was requested but no live evaluator is attached. Applying hard-fail penalty."
+            )
+            return self._hard_fail_metrics(cfg)
+
+        metrics: CandidateMetrics | None = None
+        try:
+            metrics = evaluator(list(genome), cfg, self.stop_event)
+        except Exception as err:
+            self.log_queue.put(
+                f"Live evaluator crashed for candidate {candidate_idx}: {err}. Applying hard-fail penalty."
+            )
+            metrics = None
+
+        if metrics is None:
+            live_eval_failures = self._record_live_failure()
+            if live_eval_failures <= 3 or (live_eval_failures % 10) == 0:
+                self.log_queue.put(
+                    f"Live evaluator returned no result for candidate {candidate_idx}. "
+                    "Applying hard-fail penalty and continuing."
+                )
+            return self._hard_fail_metrics(cfg)
+
+        self._reset_live_failures()
+        return metrics
 
     def _run_training(self) -> None:
         cfg = self.config
@@ -2929,6 +3188,10 @@ class PythonGATrainer(threading.Thread):
 
         generation = generation_start
         last_completed_generation = max(0, generation_start - 1)
+        if cfg.real_mode and len(self.live_evaluator_pool) > 1:
+            self.log_queue.put(
+                f"Real telemetry parallel evaluation enabled: workers={len(self.live_evaluator_pool)}"
+            )
         while True:
             if self.stop_event.is_set():
                 break
@@ -2936,29 +3199,11 @@ class PythonGATrainer(threading.Thread):
                 break
 
             results: list[tuple[list[float], CandidateMetrics]] = []
+            generation_candidate_count = 0
 
-            for candidate_idx, genome in enumerate(population, start=1):
-                if self.stop_event.is_set():
-                    break
-
-                metrics: CandidateMetrics | None = None
-                if cfg.real_mode:
-                    if self.live_evaluator is not None:
-                        metrics = self.live_evaluator(list(genome), cfg, self.stop_event)
-                        if metrics is None:
-                            self.log_queue.put(
-                                "Live evaluator returned no result. Stopping trainer to avoid synthetic fallback."
-                            )
-                            self.stop_event.set()
-                            break
-                    else:
-                        self.log_queue.put(
-                            "Real mode was requested but no live evaluator is attached. Training cannot continue."
-                        )
-                        self.stop_event.set()
-                        break
-                if metrics is None:
-                    metrics = self._evaluate(genome, waypoints)
+            def _record_candidate(genome: list[float], metrics: CandidateMetrics) -> None:
+                nonlocal eval_count, global_best, generation_candidate_count
+                generation_candidate_count += 1
                 results.append((genome, metrics))
 
                 eval_count += 1
@@ -2992,7 +3237,7 @@ class PythonGATrainer(threading.Thread):
                         generation=generation,
                         generations=cfg.generations,
                         endless_mode=cfg.endless_mode,
-                        candidate=candidate_idx,
+                        candidate=generation_candidate_count,
                         population=cfg.population,
                         eval_count=eval_count,
                         evals_per_min=evals_per_min,
@@ -3004,10 +3249,102 @@ class PythonGATrainer(threading.Thread):
                     )
                 )
 
-                # Speed control: increase time_scale -> less wall-clock evaluation delay.
-                sleep_s = max(0.0, (cfg.eval_seconds / cfg.time_scale) * 0.004)
-                if sleep_s > 0:
-                    time.sleep(min(0.10, sleep_s))
+            if cfg.real_mode:
+                evaluator_pool = [fn for fn in self.live_evaluator_pool if callable(fn)]
+                if not evaluator_pool:
+                    self.log_queue.put(
+                        "Real mode was requested but no live evaluator is attached. Training cannot continue."
+                    )
+                    self.stop_event.set()
+                    break
+
+                if len(evaluator_pool) <= 1:
+                    evaluator = evaluator_pool[0]
+                    for candidate_idx, genome in enumerate(population, start=1):
+                        if self.stop_event.is_set():
+                            break
+                        metrics = self._evaluate_live_candidate(
+                            evaluator=evaluator,
+                            genome=list(genome),
+                            cfg=cfg,
+                            candidate_idx=candidate_idx,
+                        )
+                        _record_candidate(genome, metrics)
+
+                        # Speed control: increase time_scale -> less wall-clock evaluation delay.
+                        sleep_s = max(0.0, (cfg.eval_seconds / cfg.time_scale) * 0.004)
+                        if sleep_s > 0:
+                            time.sleep(min(0.10, sleep_s))
+                else:
+                    max_workers = max(1, min(len(evaluator_pool), len(population)))
+                    assignments: list[list[tuple[int, list[float]]]] = [[] for _ in range(max_workers)]
+                    for candidate_idx, genome in enumerate(population, start=1):
+                        worker_idx = (candidate_idx - 1) % max_workers
+                        assignments[worker_idx].append((candidate_idx, list(genome)))
+
+                    completion_q: queue.Queue[tuple[int, list[float], CandidateMetrics]] = queue.Queue()
+
+                    def _worker(
+                        evaluator: Callable[[list[float], GAConfig, threading.Event], CandidateMetrics | None],
+                        jobs: list[tuple[int, list[float]]],
+                    ) -> None:
+                        for candidate_idx, genome in jobs:
+                            if self.stop_event.is_set():
+                                break
+                            metrics = self._evaluate_live_candidate(
+                                evaluator=evaluator,
+                                genome=list(genome),
+                                cfg=cfg,
+                                candidate_idx=candidate_idx,
+                            )
+                            completion_q.put((candidate_idx, genome, metrics))
+
+                    executor = ThreadPoolExecutor(max_workers=max_workers, thread_name_prefix="pyga-live")
+                    try:
+                        futures = []
+                        for worker_idx in range(max_workers):
+                            jobs = assignments[worker_idx]
+                            if not jobs:
+                                continue
+                            evaluator = evaluator_pool[worker_idx]
+                            futures.append(executor.submit(_worker, evaluator, jobs))
+
+                        pending = set(futures)
+                        while pending:
+                            try:
+                                _candidate_idx, genome, metrics = completion_q.get(timeout=0.25)
+                                _record_candidate(genome, metrics)
+                            except queue.Empty:
+                                pass
+                            done, pending = wait(pending, timeout=0.0, return_when=FIRST_COMPLETED)
+                            if done:
+                                for future in done:
+                                    try:
+                                        future.result()
+                                    except Exception as err:
+                                        self.log_queue.put(
+                                            f"Live evaluator worker failed: {err}. Continuing with partial results."
+                                        )
+
+                        while True:
+                            try:
+                                _candidate_idx, genome, metrics = completion_q.get_nowait()
+                            except queue.Empty:
+                                break
+                            _record_candidate(genome, metrics)
+                    finally:
+                        executor.shutdown(wait=True, cancel_futures=True)
+            else:
+                for genome in population:
+                    if self.stop_event.is_set():
+                        break
+                    metrics = self._evaluate(genome, waypoints)
+                    _record_candidate(genome, metrics)
+
+                    # Speed control: increase time_scale -> less wall-clock evaluation delay.
+                    sleep_s = max(0.0, (cfg.eval_seconds / cfg.time_scale) * 0.004)
+                    if sleep_s > 0:
+                        time.sleep(min(0.10, sleep_s))
 
             if not results or self.stop_event.is_set():
                 break
@@ -3026,33 +3363,54 @@ class PythonGATrainer(threading.Thread):
             else:
                 stagnation_generations += 1
 
-            mutation_boost = 1.0 + min(2.5, stagnation_generations * 0.18)
-            adaptive_mutation_rate = min(0.6, cfg.mutation_rate * (1.0 + stagnation_generations * 0.08))
-            adaptive_mutation_sigma = min(2.8, cfg.mutation_sigma * mutation_boost)
+            mutation_boost = 1.0 + min(3.0, stagnation_generations * 0.22)
+            adaptive_mutation_rate = min(0.78, cfg.mutation_rate * (1.0 + stagnation_generations * 0.10))
+            adaptive_mutation_sigma = min(3.0, cfg.mutation_sigma * mutation_boost)
             diversity_inject_ratio = 0.0
-            if stagnation_generations >= 8:
-                diversity_inject_ratio = min(0.35, 0.10 + (stagnation_generations - 8) * 0.03)
+            if stagnation_generations >= 6:
+                diversity_inject_ratio = min(0.55, 0.08 + (stagnation_generations - 6) * 0.04)
 
-            if stagnation_generations >= 4 and (stagnation_generations == 4 or stagnation_generations % 3 == 0):
+            elite_keep = cfg.elites
+            if stagnation_generations >= 12 and cfg.elites > 1:
+                elite_keep = max(1, cfg.elites // 2)
+
+            tournament_k = 3
+            if stagnation_generations >= 10:
+                tournament_k = 2
+
+            immigrant_ratio = 0.04
+            if stagnation_generations >= 8:
+                immigrant_ratio = min(0.30, 0.10 + (stagnation_generations - 8) * 0.03)
+            immigrant_count = int(round(cfg.population * immigrant_ratio))
+
+            if stagnation_generations >= 4 and (stagnation_generations == 4 or stagnation_generations % 2 == 0):
                 self.log_queue.put(
                     "Stagnation mitigation active: "
                     f"gens_without_best={stagnation_generations}, "
                     f"mutation_rate={adaptive_mutation_rate:.3f}, "
                     f"mutation_sigma={adaptive_mutation_sigma:.3f}, "
+                    f"elite_keep={elite_keep}, "
+                    f"tournament_k={tournament_k}, "
+                    f"immigrants={immigrant_count}, "
                     f"diversity_injection={diversity_inject_ratio:.2f}"
                 )
 
             next_population: list[list[float]] = []
 
-            for elite_idx in range(cfg.elites):
+            for elite_idx in range(min(elite_keep, len(results))):
                 next_population.append(list(results[elite_idx][0]))
+
+            immigrant_count = max(1, immigrant_count)
+            immigrant_slots = min(max(0, cfg.population - len(next_population)), immigrant_count)
+            for _ in range(immigrant_slots):
+                next_population.append(self._random_genome())
 
             while len(next_population) < cfg.population:
                 if diversity_inject_ratio > 0.0 and self.rng.random() < diversity_inject_ratio:
                     next_population.append(self._random_genome())
                     continue
-                parent_a, idx_a = self._tournament_select(results, k=3)
-                parent_b, _ = self._tournament_select(results, k=3, exclude_index=idx_a)
+                parent_a, idx_a = self._tournament_select(results, k=tournament_k)
+                parent_b, _ = self._tournament_select(results, k=tournament_k, exclude_index=idx_a)
                 child = self._crossover(parent_a, parent_b)
                 self._mutate(child, adaptive_mutation_rate, adaptive_mutation_sigma)
                 next_population.append(child)
@@ -3346,10 +3704,10 @@ class PythonGATrainer(threading.Thread):
                 hard_fail = True
 
             # Finish detection (only if not in abort state)
-            if checkpoint >= 118 and finished_frame is None and not hard_fail and off_track_frames <= 180:
+            if checkpoint >= 118 and finished_frame is None and not hard_fail and off_track_frames <= 520:
                 finished_frame = step
 
-            if hard_fail or off_track_frames > 180:
+            if hard_fail or off_track_frames > 520:
                 break
 
         actual_steps = min(step + 1, num_steps) if num_steps > 0 else 1
@@ -3392,7 +3750,7 @@ class PythonGATrainer(threading.Thread):
         penalty_total = 0.0
         penalty_total += collision_cost * 7.5
         penalty_total += airborne_frames * 1.2
-        penalty_total += off_track_frames * cfg.fall_frame_penalty
+        penalty_total += max(0, off_track_frames - 24) * cfg.fall_frame_penalty
         penalty_total += fall_events * cfg.fall_event_penalty
         penalty_total += reset_frames * cfg.reset_frame_penalty
         penalty_total += stall_frames * cfg.stall_frame_penalty
@@ -3772,6 +4130,8 @@ class ControlCenterGUI:
         self.log_dir = os.path.join(self.project_dir, "logs")
         os.makedirs(self.log_dir, exist_ok=True)
         self.log_file_path = os.path.join(self.log_dir, "control_center.log")
+        self.error_log_path = os.path.join(self.log_dir, "error_events.ndjson")
+        self.error_log_lock = threading.Lock()
 
         self.events: queue.Queue[TrainerUpdate] = queue.Queue()
         self.log_events: queue.Queue[str] = queue.Queue()
@@ -3833,12 +4193,12 @@ class ControlCenterGUI:
         self.ga_mutation_sigma_var = tk.DoubleVar(value=0.22)
         self.ga_elites_var = tk.IntVar(value=2)
 
-        self.ga_fall_event_penalty_var = tk.DoubleVar(value=52000.0)
-        self.ga_fall_frame_penalty_var = tk.DoubleVar(value=4600.0)
-        self.ga_fall_depth_penalty_var = tk.DoubleVar(value=14000.0)
-        self.ga_reset_penalty_var = tk.DoubleVar(value=900.0)
-        self.ga_stall_penalty_var = tk.DoubleVar(value=24.0)
-        self.ga_hard_fail_penalty_var = tk.DoubleVar(value=700000.0)
+        self.ga_fall_event_penalty_var = tk.DoubleVar(value=14000.0)
+        self.ga_fall_frame_penalty_var = tk.DoubleVar(value=220.0)
+        self.ga_fall_depth_penalty_var = tk.DoubleVar(value=3200.0)
+        self.ga_reset_penalty_var = tk.DoubleVar(value=160.0)
+        self.ga_stall_penalty_var = tk.DoubleVar(value=8.0)
+        self.ga_hard_fail_penalty_var = tk.DoubleVar(value=150000.0)
 
         self.gen_var = tk.StringVar(value="-")
         self.candidate_var = tk.StringVar(value="-")
@@ -3863,6 +4223,7 @@ class ControlCenterGUI:
         self.falls_var = tk.StringVar(value="-")
         self.min_y_var = tk.StringVar(value="-")
         self.trainer_state_var = tk.StringVar(value="Trainer: idle")
+        self.live_game_status_var = tk.StringVar(value="No live game window yet.")
 
         self.autosave_enabled_var = tk.BooleanVar(value=True)
         self.autosave_status_var = tk.StringVar(value="Autosave: pending")
@@ -3871,7 +4232,9 @@ class ControlCenterGUI:
 
         self.save_label_var = tk.StringVar(value="summer1_session")
         self.real_eval_run_id: str | None = None
-        self.real_eval_prepared = False
+        self.real_eval_run_ids: list[str] = []
+        self.real_eval_prepared_by_run: dict[str, bool] = {}
+        self.real_eval_prepare_retry_after_ts_by_run: dict[str, float] = {}
         self.summer1_overlay_points = self._resample_polyline(
             self.SUMMER1_OVERLAY_ANCHORS,
             self.SUMMER1_OVERLAY_SAMPLES,
@@ -4145,12 +4508,12 @@ class ControlCenterGUI:
         kv_row(stats, "Generation", self.gen_var, 0)
         kv_row(stats, "Candidate", self.candidate_var, 1)
         kv_row(stats, "ETA to Completion", self.eta_var, 2)
-        kv_row(stats, "ETA to First Race Completion", self.race_completion_eta_var, 3)
+        kv_row(stats, "ETA to First Race Completion (trend)", self.race_completion_eta_var, 3)
         kv_row(stats, "Evals / Min", self.evals_min_var, 4)
         kv_row(stats, "Best Fitness", self.best_fitness_var, 5)
         kv_row(stats, "Best Checkpoint", self.best_checkpoint_var, 6)
         kv_row(stats, "Best Finish Frame", self.best_finish_var, 7)
-        kv_row(stats, "Best Finish Time (s)", self.best_finish_time_var, 8)
+        kv_row(stats, "Best Finish Time (recorded s)", self.best_finish_time_var, 8)
         kv_row(stats, "Current Track Progress", self.track_progress_var, 9)
         kv_row(stats, "Next Checkpoint", self.next_checkpoint_var, 10)
         kv_row(stats, "Cleared Checkpoints", self.completed_checkpoints_var, 11)
@@ -4160,6 +4523,18 @@ class ControlCenterGUI:
         kv_row(stats, "Current Avg Speed", self.avg_speed_var, 15)
         kv_row(stats, "Current Fall Events", self.falls_var, 16)
         kv_row(stats, "Current Min Y", self.min_y_var, 17)
+
+        viewer_controls = ttk.Frame(stats)
+        viewer_controls.grid(row=18, column=0, columnspan=2, sticky="we", pady=(8, 0))
+        ttk.Button(viewer_controls, text="Show Live Game Window", command=self.show_live_game_window).pack(
+            side=tk.LEFT
+        )
+        ttk.Button(viewer_controls, text="Replay Best Now", command=self.pause_and_show_best).pack(
+            side=tk.LEFT, padx=(8, 0)
+        )
+        ttk.Label(stats, textvariable=self.live_game_status_var, wraplength=860).grid(
+            row=19, column=0, columnspan=2, sticky="w", pady=(6, 0)
+        )
 
         stats.grid_columnconfigure(0, weight=1)
 
@@ -4332,8 +4707,48 @@ class ControlCenterGUI:
             self.log_text.insert(tk.END, line + "\n")
             self.log_text.see(tk.END)
 
+    def _log_error_event(
+        self,
+        code: str,
+        message: str,
+        extra: dict[str, object] | None = None,
+    ) -> None:
+        payload: dict[str, object] = {
+            "ts": datetime.datetime.now().isoformat(timespec="seconds"),
+            "code": str(code),
+            "message": str(message),
+            "track": ProgressStore.sanitize_track(self.track_var.get()) if hasattr(self, "track_var") else "summer1",
+            "browser_choice": (self.browser_var.get().strip() or "auto") if hasattr(self, "browser_var") else "auto",
+            "instances": int(self.instances_var.get()) if hasattr(self, "instances_var") else 0,
+            "real_mode": bool(self.ga_real_mode_var.get()) if hasattr(self, "ga_real_mode_var") else True,
+        }
+        if extra:
+            payload["extra"] = extra
+        try:
+            line = json.dumps(payload, ensure_ascii=True, default=str)
+            with self.error_log_lock:
+                with open(self.error_log_path, "a", encoding="utf-8") as handle:
+                    handle.write(line + "\n")
+        except Exception:
+            pass
+
     def _queue_log(self, message: str) -> None:
         self.log_events.put(message)
+        lowered = str(message).lower()
+        error_markers = (
+            "auto-start failed",
+            "auto-start thread timeout",
+            "focus/prepare did not confirm",
+            "live evaluation error",
+            "live evaluation hard-timeout",
+            "live evaluator returned no result",
+            "could not confirm active map telemetry during preflight",
+            "could not prepare a selenium-backed",
+            "real telemetry mode could not prepare",
+            "telemetry timeout",
+        )
+        if any(marker in lowered for marker in error_markers):
+            self._log_error_event("runtime_log_error", message)
 
     # ---------- server + run windows ----------
 
@@ -4376,7 +4791,9 @@ class ControlCenterGUI:
         if self.trainer_thread is not None and self.trainer_thread.is_alive():
             self.log("Trainer is still shutting down; wait a moment and try again.")
             return False
-        self.real_eval_prepared = False
+        self.real_eval_run_ids = []
+        self.real_eval_prepared_by_run.clear()
+        self.real_eval_prepare_retry_after_ts_by_run.clear()
         self.start_train_btn.configure(state=tk.NORMAL)
         self.stop_train_btn.configure(state=tk.DISABLED)
         self.trainer_state_var.set("Trainer: idle")
@@ -4479,24 +4896,24 @@ class ControlCenterGUI:
         self.ga_generations_var.set(200)
         self.ga_endless_mode_var.set(True)
         self.ga_real_mode_var.set(True)
-        self.ga_eval_seconds_var.set(8.0)
+        self.ga_eval_seconds_var.set(9.5)
         self.ga_time_scale_var.set(7.5)
-        self.ga_mutation_rate_var.set(0.09)
-        self.ga_mutation_sigma_var.set(0.26)
+        self.ga_mutation_rate_var.set(0.11)
+        self.ga_mutation_sigma_var.set(0.34)
         self.ga_elites_var.set(elites)
 
-        # Strong anti-fall profile for safer policy search.
-        self.ga_fall_event_penalty_var.set(92_000.0)
-        self.ga_fall_frame_penalty_var.set(7_000.0)
-        self.ga_fall_depth_penalty_var.set(22_000.0)
-        self.ga_reset_penalty_var.set(1_650.0)
-        self.ga_stall_penalty_var.set(36.0)
-        self.ga_hard_fail_penalty_var.set(950_000.0)
+        # Exploration-first profile: avoid over-penalizing risky shortcuts/jumps.
+        self.ga_fall_event_penalty_var.set(14_000.0)
+        self.ga_fall_frame_penalty_var.set(220.0)
+        self.ga_fall_depth_penalty_var.set(3_200.0)
+        self.ga_reset_penalty_var.set(160.0)
+        self.ga_stall_penalty_var.set(8.0)
+        self.ga_hard_fail_penalty_var.set(150_000.0)
 
         self.log(
             "Applied CPU-based recommendations: "
             f"windows={windows} (run1 visible + workers headless), population={population}, elites={elites}, "
-            "endless mode=on, real telemetry mode=on."
+            "endless mode=on, real telemetry mode=on, exploratory penalties=on."
         )
 
     @staticmethod
@@ -4531,33 +4948,36 @@ class ControlCenterGUI:
             "hard_fail_penalty": as_float(self.ga_hard_fail_penalty_var, defaults.hard_fail_penalty),
         }
 
-    def _pick_real_eval_run_id(self) -> str | None:
+    def _pick_real_eval_run_ids(self) -> list[str]:
         if not self.browser.runs:
-            return None
-        visible_selenium = [
-            run_id
-            for run_id, run in self.browser.runs.items()
-            if (run_id in self.browser.selenium_drivers and not run.headless)
-        ]
-        if visible_selenium:
-            return sorted(visible_selenium, key=lambda rid: (0 if rid == "run1" else 1, rid))[0]
+            return []
 
-        selenium_any = [run_id for run_id in self.browser.runs.keys() if run_id in self.browser.selenium_drivers]
-        if selenium_any:
-            return sorted(selenium_any, key=lambda rid: (0 if rid == "run1" else 1, rid))[0]
-        return None
+        def order_key(rid: str) -> tuple[int, str]:
+            return (0 if rid == "run1" else 1, rid)
 
-    def _ensure_real_eval_run(self, *, track: str) -> str | None:
-        if not self._ensure_at_least_one_run_window():
-            return None
+        visible_selenium = sorted(
+            [
+                run_id
+                for run_id, run in self.browser.runs.items()
+                if (run_id in self.browser.selenium_drivers and not run.headless)
+            ],
+            key=order_key,
+        )
+        headless_selenium = sorted(
+            [
+                run_id
+                for run_id, run in self.browser.runs.items()
+                if (run_id in self.browser.selenium_drivers and run.headless)
+            ],
+            key=order_key,
+        )
+        return visible_selenium + headless_selenium
 
-        run_id = self._pick_real_eval_run_id()
-        if run_id is None:
-            self.log(
-                "Real telemetry mode requires a Selenium-backed run window "
-                "(browser auto/chrome/chromium/edge)."
-            )
-            return None
+    def _pick_real_eval_run_id(self) -> str | None:
+        run_ids = self._pick_real_eval_run_ids()
+        return run_ids[0] if run_ids else None
+
+    def _prepare_real_eval_run_id(self, *, run_id: str, track: str) -> bool:
         ready = False
         try:
             ready = self.browser.focus_and_prepare_run(
@@ -4571,10 +4991,132 @@ class ControlCenterGUI:
         if not ready:
             self.log(
                 f"{run_id}: could not confirm active map telemetry during preflight. "
-                "Auto-start likely failed; relaunch and try again."
+                "Auto-start may have failed."
+            )
+        return ready
+
+    def _recover_real_eval_run(self, *, track: str) -> str | None:
+        if not SELENIUM_AVAILABLE:
+            self.log(
+                "Real telemetry mode requires Selenium, but the Python Selenium package is not available "
+                "in this environment."
             )
             return None
-        return run_id
+
+        selected_browser = (self.browser_var.get().strip().lower() or "auto")
+        candidates: list[str] = []
+        for choice in [selected_browser, "auto", "chrome", "chromium", "edge"]:
+            if choice in {"auto", "chrome", "chromium", "edge"} and choice not in candidates:
+                candidates.append(choice)
+
+        base = self.server.start()
+        self.server_var.set("Server: running")
+        self.base_url_var.set(f"Base URL: {base}")
+
+        for choice in candidates:
+            spec = resolve_browser_spec(choice)
+            if spec is None:
+                self.log(f"Real mode recovery skipped browser={choice}: executable not found.")
+                continue
+            if spec.name not in {"chrome", "chromium", "edge"}:
+                self.log(
+                    f"Real mode recovery skipped browser={choice}: resolved to {spec.name}, "
+                    "which cannot run Selenium telemetry mode."
+                )
+                continue
+
+            self.log(f"Real mode recovery: relaunching a Selenium-backed main run (browser={choice}).")
+            launched = self.browser.launch_runs(
+                base_url=base,
+                browser_choice=choice,
+                track=track,
+                run_count=1,
+                auto_start_track=True,
+                headless_workers=False,
+            )
+            self.instances_live_var.set(f"Run instances alive: {self.browser.running_count()}")
+            self._refresh_instance_progress_panel()
+
+            if not launched:
+                self.log(f"Real mode recovery failed with browser={choice}: no run window launched.")
+                continue
+
+            run_id = self._pick_real_eval_run_id()
+            if run_id is None:
+                self.log(
+                    f"Real mode recovery launched browser={choice}, but the resulting run "
+                    "is not Selenium-backed."
+                )
+                continue
+
+            if self._prepare_real_eval_run_id(run_id=run_id, track=track):
+                self.browser_var.set(choice)
+                self.log(f"Real mode recovery succeeded on {run_id} using browser={choice}.")
+                return run_id
+
+        return None
+
+    def _ensure_real_eval_run(self, *, track: str) -> str | None:
+        if not self._ensure_at_least_one_run_window():
+            return None
+
+        run_id = self._pick_real_eval_run_id()
+        if run_id is not None:
+            if self._prepare_real_eval_run_id(run_id=run_id, track=track):
+                self.real_eval_prepared_by_run[run_id] = True
+                self.real_eval_prepare_retry_after_ts_by_run[run_id] = 0.0
+                return run_id
+            # Do not hard-block real mode here: live evaluator can still recover control
+            # by requesting ensure-control during evaluation.
+            self.real_eval_prepared_by_run[run_id] = False
+            self.real_eval_prepare_retry_after_ts_by_run[run_id] = time.time() + 35.0
+            self.log(
+                f"{run_id}: preflight did not confirm control-ready telemetry. "
+                "Proceeding with live evaluator recovery."
+            )
+            return run_id
+
+        self.log(
+            "Real telemetry mode requires a Selenium-backed run window "
+            "(browser auto/chrome/chromium/edge). Attempting automatic recovery."
+        )
+
+        recovered = self._recover_real_eval_run(track=track)
+        if recovered is not None:
+            self.real_eval_prepared_by_run[recovered] = True
+            self.real_eval_prepare_retry_after_ts_by_run[recovered] = 0.0
+            return recovered
+
+        self.log(
+            "Real telemetry mode could not prepare a Selenium-backed run automatically. "
+            "Install Selenium and use Chrome/Chromium/Edge, then relaunch."
+        )
+        self._log_error_event(
+            "real_eval_preflight_failed",
+            "Could not prepare Selenium-backed run for real telemetry mode",
+            {"track": track},
+        )
+        return None
+
+    def _ensure_real_eval_runs(self, *, track: str) -> list[str]:
+        primary = self._ensure_real_eval_run(track=track)
+        if primary is None:
+            self.real_eval_run_ids = []
+            return []
+
+        ordered: list[str] = []
+        for run_id in [primary, *self._pick_real_eval_run_ids()]:
+            if run_id and run_id not in ordered:
+                ordered.append(run_id)
+
+        if not ordered:
+            ordered = [primary]
+
+        self.real_eval_run_ids = list(ordered)
+        for run_id in ordered:
+            self.real_eval_prepared_by_run.setdefault(run_id, False)
+            self.real_eval_prepare_retry_after_ts_by_run.setdefault(run_id, 0.0)
+        return ordered
 
     def _live_result_to_metrics(self, *, result: dict[str, object], cfg: GAConfig, track: str) -> CandidateMetrics:
         def n_float(key: str, default: float = 0.0) -> float:
@@ -4688,7 +5230,7 @@ class ControlCenterGUI:
         penalty_total = 0.0
         penalty_total += collision_cost * 7.5
         penalty_total += airborne_frames * 1.2
-        penalty_total += off_track_frames * cfg.fall_frame_penalty
+        penalty_total += max(0, off_track_frames - 24) * cfg.fall_frame_penalty
         penalty_total += fall_events * cfg.fall_event_penalty
         penalty_total += reset_frames * cfg.reset_frame_penalty
         penalty_total += stall_frames * cfg.stall_frame_penalty
@@ -4743,7 +5285,9 @@ class ControlCenterGUI:
         if stop_event.is_set():
             return None
 
-        if not self.real_eval_prepared:
+        prepared_state = bool(self.real_eval_prepared_by_run.get(run_id, False))
+        retry_after_ts = float(self.real_eval_prepare_retry_after_ts_by_run.get(run_id, 0.0))
+        if (not prepared_state) and time.time() >= retry_after_ts:
             self.log_events.put(f"{run_id}: preparing map and telemetry listener...")
             prepared = False
             try:
@@ -4752,12 +5296,19 @@ class ControlCenterGUI:
                     track=track,
                     show_instructions=True,
                     focus_window=False,
+                    timeout_s=6.0,
                 )
             except Exception:
                 prepared = False
-            self.real_eval_prepared = bool(prepared)
-            if not prepared:
-                self.log_events.put(f"{run_id}: prepare did not confirm active map; retrying.")
+            self.real_eval_prepared_by_run[run_id] = bool(prepared)
+            if prepared:
+                self.real_eval_prepare_retry_after_ts_by_run[run_id] = 0.0
+            else:
+                # Avoid spending ~20s in preflight before every single evaluation.
+                self.real_eval_prepare_retry_after_ts_by_run[run_id] = time.time() + 45.0
+                self.log_events.put(
+                    f"{run_id}: prepare did not confirm active map; continuing with in-eval control recovery."
+                )
 
         result = self.browser.evaluate_genome_live(
             run_id=run_id,
@@ -4766,7 +5317,7 @@ class ControlCenterGUI:
             time_scale=cfg.time_scale,
             track=track,
             penalties=self._live_penalty_payload(cfg),
-            ensure_started=True,
+            ensure_started=False,
         )
         if result is None and not stop_event.is_set():
             self.log_events.put(f"{run_id}: telemetry timeout, retrying map start and evaluation...")
@@ -4780,8 +5331,11 @@ class ControlCenterGUI:
                 )
             except Exception:
                 prepared_retry = False
-            self.real_eval_prepared = bool(prepared_retry)
-            if not prepared_retry:
+            self.real_eval_prepared_by_run[run_id] = bool(prepared_retry)
+            if prepared_retry:
+                self.real_eval_prepare_retry_after_ts_by_run[run_id] = 0.0
+            else:
+                self.real_eval_prepare_retry_after_ts_by_run[run_id] = time.time() + 30.0
                 self.log_events.put(f"{run_id}: retry prepare still could not confirm active map.")
             result = self.browser.evaluate_genome_live(
                 run_id=run_id,
@@ -4790,11 +5344,24 @@ class ControlCenterGUI:
                 time_scale=cfg.time_scale,
                 track=track,
                 penalties=self._live_penalty_payload(cfg),
-                ensure_started=True,
+                ensure_started=False,
             )
         if result is None:
-            self.real_eval_prepared = False
+            self.real_eval_prepared_by_run[run_id] = False
+            self.real_eval_prepare_retry_after_ts_by_run[run_id] = time.time() + 20.0
+            self._log_error_event(
+                "live_eval_failed",
+                f"{run_id}: live evaluation returned no result after retry",
+                {
+                    "track": track,
+                    "eval_seconds": float(cfg.eval_seconds),
+                    "time_scale": float(cfg.time_scale),
+                },
+            )
             return None
+        if bool(result.get("controlReady", False)):
+            self.real_eval_prepared_by_run[run_id] = True
+            self.real_eval_prepare_retry_after_ts_by_run[run_id] = 0.0
         return self._live_result_to_metrics(result=result, cfg=cfg, track=track)
 
     def start_training(self) -> None:
@@ -4811,30 +5378,81 @@ class ControlCenterGUI:
         self.progress_track_var.set(f"progress/{track}")
 
         live_evaluator: Callable[[list[float], GAConfig, threading.Event], CandidateMetrics | None] | None = None
+        live_evaluator_pool: list[
+            Callable[[list[float], GAConfig, threading.Event], CandidateMetrics | None]
+        ] = []
         self.real_eval_run_id = None
-        self.real_eval_prepared = False
+        self.real_eval_run_ids = []
+        self.real_eval_prepared_by_run.clear()
+        self.real_eval_prepare_retry_after_ts_by_run.clear()
         if cfg.real_mode:
-            run_id = self._ensure_real_eval_run(track=track)
-            if run_id is None:
-                messagebox.showerror(
-                    "Real mode unavailable",
-                    "Could not prepare a Selenium-backed run window for real telemetry evaluation.\n"
-                    "Use browser=auto/chrome/chromium/edge and relaunch windows.",
+            run_ids = self._ensure_real_eval_runs(track=track)
+            if not run_ids:
+                self._log_error_event(
+                    "start_training_blocked",
+                    "Real mode unavailable: no Selenium-backed run ready",
+                    {"track": track},
                 )
-                return
-            self.real_eval_run_id = run_id
-
-            def _live_eval(genome: list[float], live_cfg: GAConfig, stop_event: threading.Event) -> CandidateMetrics | None:
-                return self._evaluate_genome_live_for_trainer(
-                    run_id=run_id,
-                    track=track,
-                    genome=genome,
-                    cfg=live_cfg,
-                    stop_event=stop_event,
+                self.log(
+                    "Real telemetry preflight failed. Falling back to synthetic GA so training can continue."
                 )
+                cfg = GAConfig(
+                    population=cfg.population,
+                    generations=cfg.generations,
+                    endless_mode=cfg.endless_mode,
+                    real_mode=False,
+                    eval_seconds=cfg.eval_seconds,
+                    time_scale=cfg.time_scale,
+                    mutation_rate=cfg.mutation_rate,
+                    mutation_sigma=cfg.mutation_sigma,
+                    elites=cfg.elites,
+                    fall_event_penalty=cfg.fall_event_penalty,
+                    fall_frame_penalty=cfg.fall_frame_penalty,
+                    fall_depth_penalty=cfg.fall_depth_penalty,
+                    reset_frame_penalty=cfg.reset_frame_penalty,
+                    stall_frame_penalty=cfg.stall_frame_penalty,
+                    hard_fail_penalty=cfg.hard_fail_penalty,
+                ).normalized()
+                self.ga_real_mode_var.set(False)
+                self._log_error_event(
+                    "start_training_real_fallback",
+                    "Fell back to synthetic mode after real preflight failure",
+                    {"track": track},
+                )
+            else:
+                self.real_eval_run_id = run_ids[0]
+                self.real_eval_run_ids = list(run_ids)
 
-            live_evaluator = _live_eval
-            self.log(f"Real telemetry mode enabled on {run_id}. Training will evaluate in-game via telemetry.")
+                for run_id in run_ids:
+
+                    def _live_eval(
+                        genome: list[float],
+                        live_cfg: GAConfig,
+                        stop_event: threading.Event,
+                        _run_id: str = run_id,
+                    ) -> CandidateMetrics | None:
+                        return self._evaluate_genome_live_for_trainer(
+                            run_id=_run_id,
+                            track=track,
+                            genome=genome,
+                            cfg=live_cfg,
+                            stop_event=stop_event,
+                        )
+
+                    live_evaluator_pool.append(_live_eval)
+
+                if live_evaluator_pool:
+                    live_evaluator = live_evaluator_pool[0]
+                if len(live_evaluator_pool) > 1:
+                    self.log(
+                        f"Real telemetry mode enabled on {self.real_eval_run_id} with "
+                        f"{len(live_evaluator_pool)} parallel evaluator windows."
+                    )
+                else:
+                    self.log(
+                        f"Real telemetry mode enabled on {self.real_eval_run_id}. "
+                        "Training will evaluate in-game via telemetry."
+                    )
 
         self.trainer_stop_event = threading.Event()
         self.trainer_thread = PythonGATrainer(
@@ -4845,6 +5463,7 @@ class ControlCenterGUI:
             log_queue=self.log_events,
             stop_event=self.trainer_stop_event,
             live_evaluator=live_evaluator,
+            live_evaluator_pool=live_evaluator_pool,
         )
 
         self.resume_snapshot = None
@@ -4859,7 +5478,8 @@ class ControlCenterGUI:
             self.log("Trainer is not running")
             return
         self.trainer_stop_event.set()
-        self.real_eval_prepared = False
+        self.real_eval_prepared_by_run.clear()
+        self.real_eval_prepare_retry_after_ts_by_run.clear()
         self.log("Stop requested for trainer")
 
     def _ensure_at_least_one_run_window(self) -> bool:
@@ -4894,64 +5514,200 @@ class ControlCenterGUI:
         self._refresh_instance_progress_panel()
         return True
 
+    def _export_best_replay_payload(
+        self,
+        *,
+        track: str,
+        genome: list[float],
+        time_scale: float,
+        penalties: dict[str, float],
+    ) -> str | None:
+        safe_track = ProgressStore.sanitize_track(track)
+        track_dir = os.path.join(self.project_dir, "progress", safe_track)
+        os.makedirs(track_dir, exist_ok=True)
+        stamp = datetime.datetime.now(datetime.timezone.utc).strftime("%Y%m%dT%H%M%SZ")
+        latest_path = os.path.join(track_dir, "best_replay_latest.json")
+        archive_path = os.path.join(track_dir, f"best_replay_{stamp}.json")
+
+        best_payload: dict[str, object] | None = None
+        if self.global_best is not None:
+            best_payload = {
+                "fitness": float(self.global_best.metrics.fitness),
+                "max_checkpoint": int(self.global_best.metrics.max_checkpoint),
+                "track_progress_pct": float(self.global_best.metrics.track_progress_pct),
+                "finish_frame": self.global_best.metrics.finish_frame,
+                "avg_speed": float(self.global_best.metrics.avg_speed),
+                "max_speed": float(self.global_best.metrics.max_speed),
+                "fall_events": int(self.global_best.metrics.fall_events),
+                "hard_fail": bool(self.global_best.metrics.hard_fail),
+            }
+
+        payload = {
+            "app": "polytrack-python-control",
+            "kind": "best-replay",
+            "saved_at": datetime.datetime.now(datetime.timezone.utc).isoformat(),
+            "track": safe_track,
+            "time_scale": float(max(1.0, time_scale)),
+            "penalties": {k: float(v) for k, v in penalties.items()},
+            "genome": [float(v) for v in genome],
+            "best_metrics": best_payload,
+        }
+        try:
+            with open(latest_path, "w", encoding="utf-8") as fh:
+                json.dump(payload, fh, indent=2)
+            with open(archive_path, "w", encoding="utf-8") as fh:
+                json.dump(payload, fh, indent=2)
+        except Exception as err:
+            self.log(f"Failed to export best replay payload: {err}")
+            return None
+
+        return latest_path
+
     def pause_and_show_best(self) -> None:
+        track = ProgressStore.sanitize_track(self.track_var.get())
+        time_scale = max(1.0, float(self.ga_time_scale_var.get()))
+        penalties = self._current_live_penalties()
+        best_genome = self.global_best.genome if (self.global_best is not None and self.global_best.genome) else None
+        if best_genome is None:
+            self.log("No best genome is available yet for live replay.")
+            return
+
+        export_path = self._export_best_replay_payload(
+            track=track,
+            genome=list(best_genome),
+            time_scale=time_scale,
+            penalties=penalties,
+        )
+
         if self.trainer_thread is not None and self.trainer_thread.is_alive():
             self.trainer_stop_event.set()
             self.trainer_state_var.set("Trainer: pausing")
             self.log("Pause requested. Trainer is stopping.")
+            join_timeout_s = 8.0
             try:
-                self.trainer_thread.join(timeout=2.0)
+                join_timeout_s = max(3.0, min(30.0, float(self.ga_eval_seconds_var.get()) + 5.0))
+            except Exception:
+                join_timeout_s = 8.0
+            try:
+                self.trainer_thread.join(timeout=join_timeout_s)
             except Exception:
                 pass
             if self.trainer_thread is not None and self.trainer_thread.is_alive():
-                self.log("Trainer is still shutting down; if replay does not start immediately, click Pause + Show Best once more.")
+                if export_path:
+                    self.log(
+                        f"Trainer is still shutting down; replay will not start yet. "
+                        f"Exported best replay payload to {export_path}"
+                    )
+                else:
+                    self.log("Trainer is still shutting down; replay will not start yet. Try again in a few seconds.")
+                return
         else:
             self.log("Trainer is already paused.")
 
         if not self._ensure_at_least_one_run_window():
             return
 
-        run_id = self.browser.pick_focus_run_id()
+        candidate_runs: list[str] = []
+        for run_id in self._pick_real_eval_run_ids():
+            run = self.browser.runs.get(run_id)
+            if run is None or run.headless:
+                continue
+            if run_id not in self.browser.selenium_drivers:
+                continue
+            candidate_runs.append(run_id)
+
+        for candidate in [self.browser.pick_focus_run_id(), self.browser.pick_main_run_id(), self.real_eval_run_id]:
+            run = self.browser.runs.get(candidate) if candidate else None
+            if (
+                candidate
+                and candidate not in candidate_runs
+                and run is not None
+                and not run.headless
+                and candidate in self.browser.selenium_drivers
+            ):
+                candidate_runs.append(candidate)
+
+        if not candidate_runs:
+            recovered = self._recover_real_eval_run(track=track)
+            if recovered:
+                run = self.browser.runs.get(recovered)
+                if run is not None and not run.headless and recovered in self.browser.selenium_drivers:
+                    candidate_runs.append(recovered)
+        if not candidate_runs:
+            if export_path:
+                self.log(
+                    f"No Selenium-backed visible run is available for replay. "
+                    f"Exported best replay payload to {export_path}"
+                )
+            else:
+                self.log("No Selenium-backed visible run is available for replay.")
+            return
+
+        for run_id in candidate_runs:
+            prepared = False
+            try:
+                prepared = self.browser.focus_and_prepare_run(
+                    run_id=run_id,
+                    track=track,
+                    show_instructions=True,
+                    focus_window=False,
+                )
+            except Exception:
+                prepared = False
+            if prepared:
+                self.log(f"Replay target prepared on {run_id} (track={track}).")
+            else:
+                self.log(f"{run_id}: prepare not confirmed; attempting live best replay anyway.")
+
+            started = False
+            try:
+                started = self.browser.start_live_best_playback(
+                    run_id=run_id,
+                    genome=best_genome,
+                    track=track,
+                    time_scale=time_scale,
+                    penalties=penalties,
+                )
+            except Exception:
+                started = False
+            if started:
+                if export_path:
+                    self.log(f"Live best policy replay started on {run_id}. Replay payload: {export_path}")
+                else:
+                    self.log(f"Live best policy replay started on {run_id}.")
+                return
+
+        if export_path:
+            self.log(f"Could not start live best replay on available runs. Exported best replay payload to {export_path}")
+        else:
+            self.log("Could not start live best replay on available runs.")
+
+    def show_live_game_window(self) -> None:
+        run_id = self.browser.pick_main_run_id()
         if run_id is None:
             self.log("No run window available to show.")
             return
+        run = self.browser.runs.get(run_id)
+        if run is None:
+            self.log(f"{run_id}: run metadata is unavailable.")
+            return
 
-        track = ProgressStore.sanitize_track(self.track_var.get())
-        ok = self.browser.focus_and_prepare_run(run_id=run_id, track=track, show_instructions=True)
-        if ok:
-            self.log(f"Showing main browser window: {run_id} (track={track}).")
-            if self.global_best is not None and self.global_best.genome:
-                started = self.browser.start_live_best_playback(
-                    run_id=run_id,
-                    genome=self.global_best.genome,
-                    track=track,
-                    time_scale=max(1.0, float(self.ga_time_scale_var.get())),
-                    penalties=self._current_live_penalties(),
-                )
-                if started:
-                    self.log(f"Live best policy replay started on {run_id}.")
-                else:
-                    self.log("Could not start live best replay. Ensure run is Selenium-backed and map is active.")
-            else:
-                self.log("No best genome is available yet for live replay.")
-        else:
-            fallback = self.browser.pick_main_run_id()
-            if fallback is not None and fallback != run_id:
-                ok2 = self.browser.focus_and_prepare_run(run_id=fallback, track=track, show_instructions=True)
-                if ok2:
-                    self.log(f"Showing fallback browser window: {fallback} (track={track}).")
-                    if self.global_best is not None and self.global_best.genome:
-                        started = self.browser.start_live_best_playback(
-                            run_id=fallback,
-                            genome=self.global_best.genome,
-                            track=track,
-                            time_scale=max(1.0, float(self.ga_time_scale_var.get())),
-                            penalties=self._current_live_penalties(),
-                        )
-                        if started:
-                            self.log(f"Live best policy replay started on {fallback}.")
-                    return
-            self.log(f"Could not focus/prepare {run_id} automatically.")
+        driver = self.browser.selenium_drivers.get(run_id)
+        if driver is not None:
+            try:
+                if run.window_handle:
+                    driver.switch_to.window(run.window_handle)
+                driver.execute_script("window.focus();")
+                self.log(f"Showing live game window: {run_id} ({run.url})")
+                return
+            except Exception as err:
+                self.log(f"{run_id}: could not focus Selenium window directly ({err}).")
+
+        try:
+            webbrowser.open(run.url, new=1)
+            self.log(f"Opened live game URL for {run_id}: {run.url}")
+        except Exception as err:
+            self.log(f"Could not open live game URL for {run_id}: {err}")
 
     def reset_history(self) -> None:
         self.history = {
@@ -4967,7 +5723,9 @@ class ControlCenterGUI:
         self.latest_snapshot = None
         self.resume_snapshot = None
         self.real_eval_run_id = None
-        self.real_eval_prepared = False
+        self.real_eval_run_ids = []
+        self.real_eval_prepared_by_run.clear()
+        self.real_eval_prepare_retry_after_ts_by_run.clear()
 
         self.gen_var.set("-")
         self.candidate_var.set("-")
@@ -4985,6 +5743,7 @@ class ControlCenterGUI:
         self.first_cp_distance_var.set("-")
         self.first_cp_reached_var.set("-")
         self.progress_summary_var.set("Waiting for training data.")
+        self.live_game_status_var.set("No live game window yet.")
         self.track_progress_bar_var.set(0.0)
         self.leg_progress_bar_var.set(0.0)
         self.completion_confidence_bar_var.set(0.0)
@@ -5177,9 +5936,21 @@ class ControlCenterGUI:
         if self.global_best is not None and self.global_best.metrics.finish_frame is not None:
             self.race_completion_eta_var.set("Complete (already solved)")
         elif race_eta_seconds is None:
-            self.race_completion_eta_var.set("Insufficient trend data")
+            self.race_completion_eta_var.set("No stable trend yet")
         else:
-            self.race_completion_eta_var.set(self._format_duration(race_eta_seconds))
+            self.race_completion_eta_var.set(f"~{self._format_duration(race_eta_seconds)}")
+
+        main_run_id = self.browser.pick_main_run_id()
+        if main_run_id is None:
+            self.live_game_status_var.set("No live game window yet.")
+        else:
+            main_run = self.browser.runs.get(main_run_id)
+            if main_run is None:
+                self.live_game_status_var.set(f"{main_run_id}: unavailable")
+            else:
+                self.live_game_status_var.set(
+                    f"Live game {main_run_id}: {main_run.status} | {main_run.detail}"
+                )
 
         self._draw_all_graphs()
 
@@ -5187,7 +5958,8 @@ class ControlCenterGUI:
             self.trainer_state_var.set("Trainer: idle")
             self.start_train_btn.configure(state=tk.NORMAL)
             self.stop_train_btn.configure(state=tk.DISABLED)
-            self.real_eval_prepared = False
+            self.real_eval_prepared_by_run.clear()
+            self.real_eval_prepare_retry_after_ts_by_run.clear()
             if update.endless_mode:
                 self.eta_var.set("Endless mode")
             elif update.eta_seconds is not None:
@@ -5201,7 +5973,8 @@ class ControlCenterGUI:
             self.trainer_state_var.set("Trainer: error")
             self.start_train_btn.configure(state=tk.NORMAL)
             self.stop_train_btn.configure(state=tk.DISABLED)
-            self.real_eval_prepared = False
+            self.real_eval_prepared_by_run.clear()
+            self.real_eval_prepare_retry_after_ts_by_run.clear()
             self.log(f"Trainer error: {update.message}")
 
     def _append_history(self, bucket: str, value: float, *, index: int | None = None) -> None:
@@ -5979,6 +6752,15 @@ class ControlCenterGUI:
         self.instance_progress_summary_var.set(
             f"Main: {main_count} | Headless workers: {headless_count} | Alive: {alive_count}/{len(rows)}"
         )
+        main_run_id = self.browser.pick_main_run_id()
+        if main_run_id is None:
+            self.live_game_status_var.set("No live game window yet.")
+        else:
+            main_run = self.browser.runs.get(main_run_id)
+            if main_run is not None:
+                self.live_game_status_var.set(
+                    f"Live game {main_run_id}: {main_run.status} | {main_run.detail}"
+                )
 
     # ---------- main loop ----------
 
@@ -6036,6 +6818,7 @@ class ControlCenterGUI:
         self.log("Control center ready. Use Launch tab to open individual game windows.")
         self.log("Python GA trainer is on the Trainer tab. Progress saves to progress/<track>/.")
         self.log(f"Persistent log file: {os.path.relpath(self.log_file_path, self.project_dir)}")
+        self.log(f"Structured error log: {os.path.relpath(self.error_log_path, self.project_dir)}")
         self.root.mainloop()
 
 

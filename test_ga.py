@@ -5,6 +5,7 @@ from __future__ import annotations
 import math
 import queue
 import threading
+import time
 import unittest
 
 # The main module requires tkinter at module level for GUI code, but
@@ -99,6 +100,37 @@ def _make_trainer(**overrides) -> PythonGATrainer:
     )
     defaults.update(overrides)
     return PythonGATrainer(**defaults)
+
+
+def _make_metrics(fitness: float = 0.0, max_checkpoint: int = 0) -> CandidateMetrics:
+    return CandidateMetrics(
+        fitness=float(fitness),
+        max_checkpoint=int(max_checkpoint),
+        track_progress_pct=0.0,
+        first_checkpoint_progress_pct=0.0,
+        distance_to_first_checkpoint=0.0,
+        checkpoints_cleared=0,
+        next_checkpoint_index=1,
+        checkpoint_leg_progress_pct=0.0,
+        distance_to_next_checkpoint_pct=0.0,
+        finish_frame=None,
+        avg_speed=0.0,
+        max_speed=0.0,
+        progress_reward=0.0,
+        speed_reward=0.0,
+        checkpoint_reward=0.0,
+        finish_reward=0.0,
+        stability_reward=0.0,
+        penalty_total=0.0,
+        collision_cost=0.0,
+        airborne_frames=0,
+        off_track_frames=0,
+        fall_events=0,
+        min_y=0.0,
+        reset_frames=0,
+        stall_frames=0,
+        hard_fail=False,
+    )
 
 
 class TestGenomeConstants(unittest.TestCase):
@@ -411,6 +443,51 @@ class TestSyntheticTraining(unittest.TestCase):
         self.assertGreater(len(best_fitnesses), 0)
         # Last best should be >= first best (GA should not regress with elitism)
         self.assertGreaterEqual(best_fitnesses[-1], best_fitnesses[0])
+
+
+class TestRealModeParallelTraining(unittest.TestCase):
+    def test_parallel_pool_uses_multiple_evaluators(self):
+        update_q: queue.Queue = queue.Queue()
+        log_q: queue.Queue = queue.Queue()
+        stop = threading.Event()
+
+        calls = [0, 0]
+        call_lock = threading.Lock()
+
+        def make_eval(slot: int, fitness_base: float):
+            def _eval(genome, _cfg, _stop_event):
+                time.sleep(0.01)
+                with call_lock:
+                    calls[slot] += 1
+                return _make_metrics(fitness=fitness_base + float(sum(genome[:3])))
+
+            return _eval
+
+        trainer = PythonGATrainer(
+            track="summer1",
+            config=GAConfig(population=8, generations=1, real_mode=True, eval_seconds=1.0, time_scale=30.0),
+            resume_snapshot=None,
+            update_queue=update_q,
+            log_queue=log_q,
+            stop_event=stop,
+            live_evaluator_pool=[make_eval(0, 10.0), make_eval(1, 20.0)],
+        )
+        trainer.start()
+        trainer.join(timeout=30.0)
+        self.assertFalse(trainer.is_alive(), "Trainer did not finish in time")
+        self.assertEqual(sum(calls), 8)
+        self.assertGreater(calls[0], 0)
+        self.assertGreater(calls[1], 0)
+
+        updates = []
+        while not update_q.empty():
+            updates.append(update_q.get_nowait())
+        self.assertTrue(any(u.kind == "finished" for u in updates))
+
+        logs = []
+        while not log_q.empty():
+            logs.append(str(log_q.get_nowait()))
+        self.assertTrue(any("parallel evaluation enabled" in line.lower() for line in logs))
 
 
 if __name__ == "__main__":
