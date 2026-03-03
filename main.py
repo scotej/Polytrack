@@ -3188,6 +3188,8 @@ class PythonGATrainer(threading.Thread):
 
         generation = generation_start
         last_completed_generation = max(0, generation_start - 1)
+        last_candidate_emit_ts = 0.0
+        last_candidate_snapshot_eval = eval_count
         if cfg.real_mode and len(self.live_evaluator_pool) > 1:
             self.log_queue.put(
                 f"Real telemetry parallel evaluation enabled: workers={len(self.live_evaluator_pool)}"
@@ -3203,6 +3205,7 @@ class PythonGATrainer(threading.Thread):
 
             def _record_candidate(genome: list[float], metrics: CandidateMetrics) -> None:
                 nonlocal eval_count, global_best, generation_candidate_count
+                nonlocal last_candidate_emit_ts, last_candidate_snapshot_eval
                 generation_candidate_count += 1
                 results.append((genome, metrics))
 
@@ -3216,7 +3219,9 @@ class PythonGATrainer(threading.Thread):
                     evals_per_min=evals_per_min,
                 )
 
+                new_global_best = False
                 if global_best is None or metrics.fitness > global_best.metrics.fitness:
+                    new_global_best = True
                     global_best = GlobalBest(genome=list(genome), metrics=metrics)
                     self.log_queue.put(
                         "New best fitness="
@@ -3224,12 +3229,30 @@ class PythonGATrainer(threading.Thread):
                         f"falls={metrics.fall_events} min_y={metrics.min_y:.2f}"
                     )
 
-                snapshot = self._make_snapshot(
-                    generation_completed=max(0, generation - 1),
-                    eval_count=eval_count,
-                    population=population,
-                    global_best=global_best,
+                now_ts = time.time()
+                should_emit_candidate = (
+                    generation_candidate_count <= 2
+                    or generation_candidate_count == cfg.population
+                    or new_global_best
+                    or (now_ts - last_candidate_emit_ts) >= 0.40
                 )
+                if not should_emit_candidate:
+                    return
+
+                snapshot: TrainerSnapshot | None = None
+                snapshot_interval_evals = max(12, cfg.population // 2)
+                if (
+                    new_global_best
+                    or generation_candidate_count == cfg.population
+                    or (eval_count - last_candidate_snapshot_eval) >= snapshot_interval_evals
+                ):
+                    snapshot = self._make_snapshot(
+                        generation_completed=max(0, generation - 1),
+                        eval_count=eval_count,
+                        population=population,
+                        global_best=global_best,
+                    )
+                    last_candidate_snapshot_eval = eval_count
 
                 self.update_queue.put(
                     TrainerUpdate(
@@ -3248,6 +3271,7 @@ class PythonGATrainer(threading.Thread):
                         snapshot=snapshot,
                     )
                 )
+                last_candidate_emit_ts = now_ts
 
             if cfg.real_mode:
                 evaluator_pool = [fn for fn in self.live_evaluator_pool if callable(fn)]
@@ -4235,6 +4259,8 @@ class ControlCenterGUI:
         self.real_eval_run_ids: list[str] = []
         self.real_eval_prepared_by_run: dict[str, bool] = {}
         self.real_eval_prepare_retry_after_ts_by_run: dict[str, float] = {}
+        self._last_graph_draw_ts = 0.0
+        self._last_instance_panel_refresh_ts = 0.0
         self.summer1_overlay_points = self._resample_polyline(
             self.SUMMER1_OVERLAY_ANCHORS,
             self.SUMMER1_OVERLAY_SAMPLES,
@@ -4764,6 +4790,52 @@ class ControlCenterGUI:
         self.base_url_var.set("Base URL: -")
         self.log("Static server stopped")
 
+    @staticmethod
+    def _detect_total_ram_gb() -> float:
+        try:
+            system = platform.system().lower()
+            if system == "darwin":
+                out = subprocess.check_output(["sysctl", "-n", "hw.memsize"], text=True, timeout=1.5).strip()
+                mem_bytes = int(out)
+                if mem_bytes > 0:
+                    return float(mem_bytes) / float(1024 ** 3)
+            if system == "linux":
+                with open("/proc/meminfo", "r", encoding="utf-8") as fh:
+                    for line in fh:
+                        if not line.startswith("MemTotal:"):
+                            continue
+                        parts = line.split()
+                        if len(parts) >= 2:
+                            kb = int(parts[1])
+                            return float(kb) / (1024.0 * 1024.0)
+                        break
+        except Exception:
+            pass
+        try:
+            page_size = int(os.sysconf("SC_PAGE_SIZE"))
+            pages = int(os.sysconf("SC_PHYS_PAGES"))
+            if page_size > 0 and pages > 0:
+                return float(page_size * pages) / float(1024 ** 3)
+        except Exception:
+            pass
+        return 8.0
+
+    def _hardware_profile(self) -> tuple[int, float, bool]:
+        cores = max(2, int(os.cpu_count() or 8))
+        ram_gb = max(2.0, min(512.0, float(self._detect_total_ram_gb())))
+        apple_silicon = platform.system().lower() == "darwin" and platform.machine().lower() in {"arm64", "aarch64"}
+        return cores, ram_gb, apple_silicon
+
+    def _recommended_parallel_eval_limit(self) -> int:
+        cores, ram_gb, _apple_silicon = self._hardware_profile()
+        if ram_gb <= 8.8:
+            return max(1, min(6, max(1, cores - 2)))
+        if ram_gb <= 12.5:
+            return max(1, min(8, max(1, cores - 1)))
+        if ram_gb <= 18.0:
+            return max(1, min(10, max(1, cores)))
+        return max(1, min(12, max(1, cores + 1)))
+
     def _collect_launch(self) -> tuple[str, int, str] | None:
         track = ProgressStore.sanitize_track(self.track_var.get())
         self.track_var.set(track)
@@ -4775,6 +4847,12 @@ class ControlCenterGUI:
             return None
         runs = max(1, min(12, runs))
         self.instances_var.set(runs)
+        recommended_limit = self._recommended_parallel_eval_limit()
+        if runs > recommended_limit:
+            self.log(
+                f"Hardware note: {runs} instances requested, but this machine is usually fastest around "
+                f"{recommended_limit} parallel Selenium evaluators."
+            )
 
         browser = self.browser_var.get().strip() or "auto"
         return track, runs, browser
@@ -4882,10 +4960,17 @@ class ControlCenterGUI:
         return cfg
 
     def apply_recommended_settings(self) -> None:
-        cores = max(2, int(os.cpu_count() or 8))
-        windows = max(1, min(12, cores // 2))
-        population = max(24, min(192, windows * 14))
-        elites = max(2, min(16, population // 16))
+        cores, ram_gb, apple_silicon = self._hardware_profile()
+        windows = self._recommended_parallel_eval_limit()
+        if apple_silicon and ram_gb <= 8.8:
+            # Stable overnight profile for 8 GB Apple Silicon.
+            windows = min(windows, 6)
+        population = max(24, min(160, windows * 11))
+        elites = max(2, min(12, population // 18))
+        eval_seconds = 8.2 if ram_gb <= 8.8 else 9.2
+        time_scale = 9.0 if ram_gb <= 8.8 else 8.0
+        mutation_rate = 0.12 if ram_gb <= 8.8 else 0.11
+        mutation_sigma = 0.36 if ram_gb <= 8.8 else 0.34
 
         self.instances_var.set(windows)
         self.browser_var.set("auto")
@@ -4896,10 +4981,10 @@ class ControlCenterGUI:
         self.ga_generations_var.set(200)
         self.ga_endless_mode_var.set(True)
         self.ga_real_mode_var.set(True)
-        self.ga_eval_seconds_var.set(9.5)
-        self.ga_time_scale_var.set(7.5)
-        self.ga_mutation_rate_var.set(0.11)
-        self.ga_mutation_sigma_var.set(0.34)
+        self.ga_eval_seconds_var.set(eval_seconds)
+        self.ga_time_scale_var.set(time_scale)
+        self.ga_mutation_rate_var.set(mutation_rate)
+        self.ga_mutation_sigma_var.set(mutation_sigma)
         self.ga_elites_var.set(elites)
 
         # Exploration-first profile: avoid over-penalizing risky shortcuts/jumps.
@@ -4911,9 +4996,10 @@ class ControlCenterGUI:
         self.ga_hard_fail_penalty_var.set(150_000.0)
 
         self.log(
-            "Applied CPU-based recommendations: "
+            "Applied hardware-aware recommendations: "
+            f"cores={cores}, ram={ram_gb:.1f}GB, "
             f"windows={windows} (run1 visible + workers headless), population={population}, elites={elites}, "
-            "endless mode=on, real telemetry mode=on, exploratory penalties=on."
+            f"eval_seconds={eval_seconds:.1f}, time_scale={time_scale:.1f}, endless mode=on, real telemetry mode=on."
         )
 
     @staticmethod
@@ -5420,6 +5506,13 @@ class ControlCenterGUI:
                     {"track": track},
                 )
             else:
+                max_effective_workers = max(1, self._recommended_parallel_eval_limit())
+                if len(run_ids) > max_effective_workers:
+                    self.log(
+                        f"Using {max_effective_workers}/{len(run_ids)} run windows for live evaluation "
+                        f"to match hardware limits."
+                    )
+                    run_ids = run_ids[:max_effective_workers]
                 self.real_eval_run_id = run_ids[0]
                 self.real_eval_run_ids = list(run_ids)
 
@@ -5952,7 +6045,14 @@ class ControlCenterGUI:
                     f"Live game {main_run_id}: {main_run.status} | {main_run.detail}"
                 )
 
-        self._draw_all_graphs()
+        should_draw_graphs = (
+            update.kind in {"generation", "finished", "error"}
+            or update.best is not None
+            or (time.time() - float(self._last_graph_draw_ts)) >= 0.75
+        )
+        if should_draw_graphs:
+            self._draw_all_graphs()
+            self._last_graph_draw_ts = time.time()
 
         if update.kind == "finished":
             self.trainer_state_var.set("Trainer: idle")
@@ -6766,22 +6866,30 @@ class ControlCenterGUI:
 
     def _tick_poll_events(self) -> None:
         try:
-            while True:
+            drained_logs = 0
+            while drained_logs < 240:
                 try:
                     message = self.log_events.get_nowait()
                 except queue.Empty:
                     break
                 self.log(message)
+                drained_logs += 1
 
-            while True:
+            drained_updates = 0
+            while drained_updates < 180:
                 try:
                     update = self.events.get_nowait()
                 except queue.Empty:
                     break
                 self._consume_update(update)
+                drained_updates += 1
 
             self.instances_live_var.set(f"Run instances alive: {self.browser.running_count()}")
-            self._refresh_instance_progress_panel()
+            now_ts = time.time()
+            refresh_interval_s = 0.85 if (self.trainer_thread is not None and self.trainer_thread.is_alive()) else 0.35
+            if (now_ts - float(self._last_instance_panel_refresh_ts)) >= refresh_interval_s:
+                self._refresh_instance_progress_panel()
+                self._last_instance_panel_refresh_ts = now_ts
         except Exception as err:
             try:
                 self.log(f"UI poll loop error: {err}")
@@ -6790,7 +6898,7 @@ class ControlCenterGUI:
                 pass
         finally:
             try:
-                self.root.after(140, self._tick_poll_events)
+                self.root.after(180, self._tick_poll_events)
             except Exception:
                 pass
 
